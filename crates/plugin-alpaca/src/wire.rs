@@ -222,12 +222,13 @@ fn parse_opt_decimal(field: &str, raw: Option<&str>) -> Result<Option<FixedDecim
     }
 }
 
-fn parse_side(raw: &str) -> OrderSide {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower == "sell" || lower == "sell_short" || lower == "sell_short_exempt" {
-        OrderSide::Sell
-    } else {
-        OrderSide::Buy
+fn parse_side(field: &str, raw: &str) -> Result<OrderSide, GatewayError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "buy" => Ok(OrderSide::Buy),
+        "sell" | "sell_short" | "sell_short_exempt" => Ok(OrderSide::Sell),
+        other => Err(GatewayError::Parse(format!(
+            "unknown Alpaca side for `{field}`: {other:?}"
+        ))),
     }
 }
 
@@ -475,7 +476,7 @@ fn map_alpaca_order_with_parent(
         symbol: canonical,
         broker_symbol,
         asset_class,
-        side: parse_side(&wire.side),
+        side: parse_side("order.side", &wire.side)?,
         order_type: parse_order_type(&wire.order_type),
         order_class: parse_order_class(wire.order_class.as_deref()),
         time_in_force: parse_tif(tif_opt),
@@ -579,7 +580,7 @@ pub fn map_alpaca_fills(
             plugin_id: plugin_id.to_string(),
             symbol: canonical,
             broker_symbol,
-            side: parse_side(&a.side),
+            side: parse_side("fill.side", &a.side)?,
             qty: parse_decimal("fill.qty", &a.qty)?,
             price: parse_decimal("fill.price", &a.price)?,
             executed_at_utc: a.transaction_time,

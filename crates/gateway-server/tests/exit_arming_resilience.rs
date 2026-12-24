@@ -1446,7 +1446,7 @@ async fn scenario_9_software_oco_equity_rth_without_limit_price_uses_market_orde
 }
 
 #[tokio::test]
-async fn scenario_10_non_bracket_short_simple_entry_fails_closed_under_require_bracket_on_entry() {
+async fn scenario_10_non_bracket_short_simple_entry_requires_exit_plan_and_arms_buy_to_close() {
     let dir = tempfile::Builder::new()
         .prefix("tg-short-bracket-gate")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -1454,8 +1454,8 @@ async fn scenario_10_non_bracket_short_simple_entry_fails_closed_under_require_b
     let broker = FaultInjectingBroker::new("robinhood", false, false);
     let (base, state) = start_gateway(dir.path().to_path_buf(), broker.clone()).await;
     assert!(state.current_risk_policy().require_bracket_on_entry);
-    // Even with a registered fill callback (`has_callbacks() == true`), short Simple entries
-    // MUST still fail closed under `require_bracket_on_entry`.
+    // Even with a registered fill callback (`has_callbacks() == true`), a BARE short Simple entry
+    // without explicit take_profit/stop_loss MUST still fail closed under `require_bracket_on_entry`.
     state
         .fill_callbacks
         .register("http://127.0.0.1:18080/cb")
@@ -1463,7 +1463,37 @@ async fn scenario_10_non_bracket_short_simple_entry_fails_closed_under_require_b
     assert!(state.fill_callbacks.has_callbacks());
 
     let http = reqwest::Client::new();
-    let resp = http
+    let bare_resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "sell",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "reference_price": "200.00",
+            "position_intent": "sell_to_open",
+            "client_order_id": "short-simple-bare-blocked-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bare_body = bare_resp.text().await.unwrap();
+    assert!(
+        bare_body.contains("require_bracket_on_entry"),
+        "expected require_bracket_on_entry rejection for bare short, got: {bare_body}"
+    );
+    assert!(broker.submitted_wire_requests().await.is_empty());
+    assert!(state.exit_plans.lock().await.list_all().is_empty());
+
+    // A short Simple entry WITH explicit take_profit + stop_loss satisfies gateway write-ahead
+    // exit protection on a non-bracket broker, yet STILL fails closed under `short_equity_disabled`
+    // while `allow_short_equity == false`.
+    let disabled_resp = http
         .post(format!("{base}/v1/orders"))
         .json(&json!({
             "symbol": "AAPL",
@@ -1478,19 +1508,58 @@ async fn scenario_10_non_bracket_short_simple_entry_fails_closed_under_require_b
             "position_intent": "sell_to_open",
             "take_profit": { "limit_price": "180.00" },
             "stop_loss": { "stop_price": "210.00" },
-            "client_order_id": "short-simple-blocked-1"
+            "client_order_id": "short-simple-disabled-1"
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body = resp.text().await.unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let disabled_body = disabled_resp.text().await.unwrap();
     assert!(
-        body.contains("require_bracket_on_entry"),
-        "expected require_bracket_on_entry rejection, got: {body}"
+        disabled_body.contains("short_equity_disabled"),
+        "expected short_equity_disabled rejection, got: {disabled_body}"
     );
     assert!(broker.submitted_wire_requests().await.is_empty());
     assert!(state.exit_plans.lock().await.list_all().is_empty());
+
+    // Once short equity is explicitly enabled in preferences, the planned short Simple entry
+    // persists a write-ahead short exit plan cleanly and strips broker-unsupported legs on wire.
+    let mut prefs = state.current_preferences();
+    prefs.allow_short_equity = true;
+    state.update_preferences(prefs).unwrap();
+
+    let planned_resp = http
+        .post(format!("{base}/v1/orders"))
+        .json(&json!({
+            "symbol": "AAPL",
+            "asset_class": "us_equity",
+            "side": "sell",
+            "order_type": "limit",
+            "order_class": "simple",
+            "time_in_force": "day",
+            "qty": "5",
+            "limit_price": "200.00",
+            "reference_price": "200.00",
+            "position_intent": "sell_to_open",
+            "take_profit": { "limit_price": "180.00" },
+            "stop_loss": { "stop_price": "210.00" },
+            "client_order_id": "short-simple-planned-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(planned_resp.status(), StatusCode::CREATED);
+    let plans = state.exit_plans.lock().await.list_all();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].entry_side, OrderSide::Sell);
+    assert_eq!(
+        plans[0].take_profit_price,
+        Some(FixedDecimal::from_str_exact("180.00").unwrap())
+    );
+    assert_eq!(
+        plans[0].stop_loss_price,
+        Some(FixedDecimal::from_str_exact("210.00").unwrap())
+    );
 }
 
 #[tokio::test]

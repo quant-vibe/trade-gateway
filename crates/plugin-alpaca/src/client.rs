@@ -17,7 +17,7 @@ use alpaca_markets::{
     ListOrdersParams, QueryOrderStatus, Quote, Snapshot, ALPACA_DATA_BASE_URL,
 };
 use async_trait::async_trait;
-use chrono::SecondsFormat;
+use chrono::{DateTime, SecondsFormat, Utc};
 use gateway_core::{
     canonicalize_symbol, current_us_market_clock, is_occ_option_symbol, redact_secrets, Account,
     Asset, AssetClass, Fill, FillFilter, FixedDecimal, GatewayError, HealthStatus, LiveQuote,
@@ -101,6 +101,23 @@ fn positive_fixed(v: f64) -> Option<FixedDecimal> {
     FixedDecimal::from_f64_checked(v)
         .ok()
         .filter(|p| p.is_positive())
+}
+
+fn parse_quote_ts(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Compare two optional RFC 3339 quote timestamps chronologically rather than lexicographically
+/// (so varying fractional-second widths and timezone offsets compare accurately).
+pub fn is_newer_quote_timestamp(candidate: Option<&str>, existing: Option<&str>) -> bool {
+    match (parse_quote_ts(candidate), parse_quote_ts(existing)) {
+        (Some(c), Some(e)) => c > e,
+        (Some(_), None) => true,
+        (None, Some(_)) | (None, None) => false,
+    }
 }
 
 fn midpoint_price(
@@ -478,7 +495,10 @@ impl BrokerPlugin for AlpacaPlugin {
                 for (sym, bq) in boats_quotes {
                     let replace = match chunk_quotes.get(&sym) {
                         None => true,
-                        Some(existing) => bq.timestamp_utc > existing.timestamp_utc,
+                        Some(existing) => is_newer_quote_timestamp(
+                            bq.timestamp_utc.as_deref(),
+                            existing.timestamp_utc.as_deref(),
+                        ),
                     };
                     if replace {
                         chunk_quotes.insert(sym, bq);
@@ -528,7 +548,7 @@ impl BrokerPlugin for AlpacaPlugin {
         };
         let params = ListOrdersParams {
             status,
-            limit: filter.limit.unwrap_or(100).clamp(1, 500) as u16,
+            limit: filter.limit.unwrap_or(500).clamp(1, 500) as u16,
             after: None,
             until: None,
             direction: Some("desc".to_string()),
@@ -552,18 +572,58 @@ impl BrokerPlugin for AlpacaPlugin {
     }
 
     async fn list_fills(&self, filter: &FillFilter) -> Result<Vec<Fill>, GatewayError> {
-        let params = ListFillActivitiesParams {
-            direction: Some("desc".to_string()),
-            page_size: Some(filter.limit.unwrap_or(100).clamp(1, 100) as u16),
-            ..ListFillActivitiesParams::default()
+        const MAX_FILL_PAGES: usize = 5;
+        const ALPACA_MAX_FILL_PAGE_SIZE: usize = 100;
+
+        let requested_limit = filter.limit.unwrap_or(100).max(1);
+        let has_symbol_filter = filter
+            .symbol
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let per_page = if has_symbol_filter {
+            ALPACA_MAX_FILL_PAGE_SIZE
+        } else {
+            requested_limit.min(ALPACA_MAX_FILL_PAGE_SIZE)
         };
         let secrets = self.secrets();
-        let raw = self
-            .client
-            .list_fill_activities(&params)
-            .await
-            .map_err(|e| map_alpaca_error(e, &secrets))?;
-        map_alpaca_fills(raw, &self.config.plugin_id, filter.symbol.as_deref())
+        let mut collected: Vec<Fill> = Vec::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        let mut page_token: Option<String> = None;
+
+        for _ in 0..MAX_FILL_PAGES {
+            let params = ListFillActivitiesParams {
+                direction: Some("desc".to_string()),
+                page_size: Some(per_page as u16),
+                page_token: page_token.clone(),
+                ..ListFillActivitiesParams::default()
+            };
+            let raw = self
+                .client
+                .list_fill_activities(&params)
+                .await
+                .map_err(|e| map_alpaca_error(e, &secrets))?;
+            let raw_len = raw.len();
+            let next_token = raw
+                .last()
+                .map(|a| a.id.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mapped = map_alpaca_fills(raw, &self.config.plugin_id, filter.symbol.as_deref())?;
+            for fill in mapped {
+                if fill.id.trim().is_empty() || seen_ids.insert(fill.id.clone()) {
+                    collected.push(fill);
+                    if collected.len() >= requested_limit {
+                        collected.truncate(requested_limit);
+                        return Ok(collected);
+                    }
+                }
+            }
+            if raw_len < per_page || next_token.is_none() || next_token == page_token {
+                break;
+            }
+            page_token = next_token;
+        }
+        collected.truncate(requested_limit);
+        Ok(collected)
     }
 
     async fn get_asset(&self, symbol: &str) -> Result<Asset, GatewayError> {
@@ -725,5 +785,36 @@ mod tests {
             ),
             GatewayError::OrderRejected { status: 422, .. }
         ));
+    }
+
+    #[test]
+    fn compares_quote_timestamps_as_utc_datetime_not_lexicographically() {
+        // Lexicographically 'Z' (90) > '.' (46), so string compare wrongly treated .5Z as older than Z.
+        assert!(is_newer_quote_timestamp(
+            Some("2026-12-23T20:00:00.5Z"),
+            Some("2026-12-23T20:00:00Z")
+        ));
+        assert!(!is_newer_quote_timestamp(
+            Some("2026-12-23T20:00:00Z"),
+            Some("2026-12-23T20:00:00.5Z")
+        ));
+        // Timezone offset: 15:00:01-05:00 == 20:00:01Z > 20:00:00Z.
+        assert!(is_newer_quote_timestamp(
+            Some("2026-12-23T15:00:01-05:00"),
+            Some("2026-12-23T20:00:00Z")
+        ));
+        // Varying fractional precision: .2Z > .123456Z.
+        assert!(is_newer_quote_timestamp(
+            Some("2026-12-23T20:00:00.2Z"),
+            Some("2026-12-23T20:00:00.123456Z")
+        ));
+        // Equal instants with different representations.
+        assert!(!is_newer_quote_timestamp(
+            Some("2026-12-23T15:00:00-05:00"),
+            Some("2026-12-23T20:00:00.000Z")
+        ));
+        // Missing/invalid existing yields true for valid candidate; invalid candidate never replaces valid.
+        assert!(is_newer_quote_timestamp(Some("2026-12-23T20:00:00Z"), None));
+        assert!(!is_newer_quote_timestamp(Some("not-a-timestamp"), Some("2026-12-23T20:00:00Z")));
     }
 }

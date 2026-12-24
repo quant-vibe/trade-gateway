@@ -55,7 +55,19 @@ pub fn decimal_to_fixed(v: DecimalValue) -> Result<FixedDecimal, DecimalError> {
 
 impl From<FixedDecimal> for DecimalValue {
     fn from(v: FixedDecimal) -> Self {
-        decimal_from_fixed(v).unwrap_or(Self { units: 0, nanos: 0 })
+        decimal_from_fixed(v).unwrap_or_else(|_| {
+            if v.is_negative() {
+                Self {
+                    units: i64::MIN,
+                    nanos: -999_999_999,
+                }
+            } else {
+                Self {
+                    units: i64::MAX,
+                    nanos: 999_999_999,
+                }
+            }
+        })
     }
 }
 

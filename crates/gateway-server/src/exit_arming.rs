@@ -51,6 +51,7 @@ const MAX_EXIT_RETRY_BACKOFF_SECS: i64 = 60;
 const EXIT_RETRY_ALERT_THRESHOLD: u32 = 3;
 const SUBMITTING_ORPHAN_GRACE_SECS: i64 = 120;
 const MAX_PERSISTED_PLANS: usize = 512;
+pub const ZERO_POSITION_COMPLETE_GRACE_POLLS: u32 = 3;
 
 /// Lifecycle state of a gateway-managed exit arming plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,9 +90,15 @@ pub struct GatewayPendingExitPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_order_id: Option<String>,
     pub entry_client_order_id: String,
+    /// Immutable key captured on creation so exit `client_order_id`s never shift once `entry_order_id` arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
     pub entry_qty: FixedDecimal,
     pub filled_qty: FixedDecimal,
     pub exit_covered_qty: FixedDecimal,
+    /// Cumulative filled quantity already accounted for per terminal exit order ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exited_order_filled_qty: BTreeMap<String, FixedDecimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take_profit_price: Option<FixedDecimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +114,10 @@ pub struct GatewayPendingExitPlan {
     pub status: GatewayExitPlanStatus,
     #[serde(default)]
     pub retry_count: u32,
+    #[serde(default)]
+    pub zero_position_polls: u32,
+    #[serde(default)]
+    pub position_seen_live: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_retry_at_utc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,17 +151,26 @@ impl GatewayPendingExitPlan {
             }
         });
         let now = Utc::now().to_rfc3339();
+        let plan_id = format!("exitplan-{}", Uuid::new_v4());
+        let trimmed_cid = req.client_order_id.trim();
+        let stable_key = if !trimmed_cid.is_empty() {
+            trimmed_cid.to_string()
+        } else {
+            plan_id.clone()
+        };
         Some(Self {
-            plan_id: format!("exitplan-{}", Uuid::new_v4()),
+            plan_id,
             plugin_id: plugin_id.to_string(),
             symbol,
             asset_class,
             entry_side: req.side,
             entry_order_id: None,
             entry_client_order_id: req.client_order_id.clone(),
+            idempotency_key: Some(stable_key),
             entry_qty: req.qty.unwrap_or(FixedDecimal::ZERO),
             filled_qty: FixedDecimal::ZERO,
             exit_covered_qty: FixedDecimal::ZERO,
+            exited_order_filled_qty: BTreeMap::new(),
             take_profit_price: req.take_profit.as_ref().map(|tp| tp.limit_price),
             stop_loss_price: req.stop_loss.as_ref().map(|sl| sl.stop_price),
             stop_loss_limit_price: req.stop_loss.as_ref().and_then(|sl| sl.limit_price),
@@ -159,6 +179,8 @@ impl GatewayPendingExitPlan {
             armed_exit_order_ids: Vec::new(),
             status: GatewayExitPlanStatus::Submitting,
             retry_count: 0,
+            zero_position_polls: 0,
+            position_seen_live: false,
             next_retry_at_utc: None,
             last_error: None,
             alerted_retry_failure: false,
@@ -172,11 +194,30 @@ impl GatewayPendingExitPlan {
     }
 
     /// Stable key identifying the entry order for deterministic exit `client_order_id` generation.
+    /// Prefers the immutable key captured on creation / non-empty `entry_client_order_id` so
+    /// populating `entry_order_id` after a concurrent WS fill never shifts the exit key.
     pub fn idempotency_key(&self) -> &str {
-        self.entry_order_id
+        if let Some(key) = self
+            .idempotency_key
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(self.entry_client_order_id.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return key;
+        }
+        let cid = self.entry_client_order_id.trim();
+        if !cid.is_empty() {
+            return cid;
+        }
+        if let Some(oid) = self
+            .entry_order_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return oid;
+        }
+        self.plan_id.as_str()
     }
 }
 
@@ -301,9 +342,12 @@ impl GatewayExitPlanStore {
 
     pub fn upsert(&mut self, mut plan: GatewayPendingExitPlan) -> Result<(), GatewayError> {
         plan.updated_at_utc = Utc::now().to_rfc3339();
-        self.plans.insert(plan.plan_id.clone(), plan);
-        self.prune_old_terminal();
-        self.persist()
+        let mut next = self.plans.clone();
+        next.insert(plan.plan_id.clone(), plan);
+        Self::prune_old_terminal_map(&mut next);
+        self.persist_map(&next)?;
+        self.plans = next;
+        Ok(())
     }
 
     pub fn get(&self, plan_id: &str) -> Option<GatewayPendingExitPlan> {
@@ -350,9 +394,10 @@ impl GatewayExitPlanStore {
         old_order_id: &str,
         replaced: &Order,
     ) -> Result<(), GatewayError> {
+        let mut next = self.plans.clone();
         let mut changed = false;
         let now = Utc::now().to_rfc3339();
-        for plan in self.plans.values_mut() {
+        for plan in next.values_mut() {
             if plan.status.is_terminal() {
                 continue;
             }
@@ -399,7 +444,8 @@ impl GatewayExitPlanStore {
             }
         }
         if changed {
-            self.persist()?;
+            self.persist_map(&next)?;
+            self.plans = next;
         }
         Ok(())
     }
@@ -410,9 +456,10 @@ impl GatewayExitPlanStore {
         &mut self,
         order_id: &str,
     ) -> Result<(), GatewayError> {
+        let mut next = self.plans.clone();
         let mut changed = false;
         let now = Utc::now().to_rfc3339();
-        for plan in self.plans.values_mut() {
+        for plan in next.values_mut() {
             if plan.status.is_terminal() {
                 continue;
             }
@@ -430,31 +477,34 @@ impl GatewayExitPlanStore {
             }
         }
         if changed {
-            self.persist()?;
+            self.persist_map(&next)?;
+            self.plans = next;
         }
         Ok(())
     }
 
-    fn prune_old_terminal(&mut self) {
-        if self.plans.len() <= MAX_PERSISTED_PLANS {
+    fn prune_old_terminal_map(plans: &mut BTreeMap<String, GatewayPendingExitPlan>) {
+        if plans.len() <= MAX_PERSISTED_PLANS {
             return;
         }
-        let mut terminal_ids: Vec<(String, String)> = self
-            .plans
+        let mut terminal_ids: Vec<(String, String)> = plans
             .values()
             .filter(|p| p.status.is_terminal())
             .map(|p| (p.updated_at_utc.clone(), p.plan_id.clone()))
             .collect();
         terminal_ids.sort();
-        let remove_count = self.plans.len().saturating_sub(MAX_PERSISTED_PLANS);
+        let remove_count = plans.len().saturating_sub(MAX_PERSISTED_PLANS);
         for (_, pid) in terminal_ids.into_iter().take(remove_count) {
-            self.plans.remove(&pid);
+            plans.remove(&pid);
         }
     }
 
-    fn persist(&self) -> Result<(), GatewayError> {
+    fn persist_map(
+        &self,
+        plans: &BTreeMap<String, GatewayPendingExitPlan>,
+    ) -> Result<(), GatewayError> {
         let payload = PersistedExitPlans {
-            plans: self.plans.values().cloned().collect(),
+            plans: plans.values().cloned().collect(),
         };
         let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| {
             GatewayError::Vault(format!("failed serializing pending_exit_plans: {e}"))
@@ -463,16 +513,136 @@ impl GatewayExitPlanStore {
     }
 }
 
-fn live_long_position<'a>(positions: &'a [Position], symbol: &str) -> Option<&'a Position> {
-    positions
-        .iter()
-        .find(|p| canonical_symbol_eq(&p.symbol, symbol) && p.qty.is_positive())
+async fn upsert_plan_logged(state: &GatewayState, plan: GatewayPendingExitPlan, context: &str) {
+    let plan_id = plan.plan_id.clone();
+    if let Err(err) = state.exit_plans.lock().await.upsert(plan) {
+        warn!(
+            plan_id = %plan_id,
+            context = context,
+            error = %err,
+            "failed persisting gateway pending exit plan"
+        );
+    }
 }
 
-fn live_long_qty(positions: &[Position], symbol: &str) -> FixedDecimal {
-    live_long_position(positions, symbol)
-        .map(|p| p.qty)
+fn exit_side_for_entry(entry_side: OrderSide) -> OrderSide {
+    match entry_side {
+        OrderSide::Buy => OrderSide::Sell,
+        OrderSide::Sell => OrderSide::Buy,
+    }
+}
+
+fn exit_position_intent(exit_side: OrderSide) -> PositionIntent {
+    match exit_side {
+        OrderSide::Sell => PositionIntent::SellToClose,
+        OrderSide::Buy => PositionIntent::BuyToClose,
+    }
+}
+
+fn live_position_for_side<'a>(
+    positions: &'a [Position],
+    symbol: &str,
+    entry_side: OrderSide,
+) -> Option<&'a Position> {
+    positions.iter().find(|p| {
+        canonical_symbol_eq(&p.symbol, symbol)
+            && match entry_side {
+                OrderSide::Buy => p.qty.is_positive(),
+                OrderSide::Sell => p.qty.is_negative(),
+            }
+    })
+}
+
+fn live_abs_qty_for_side(
+    positions: &[Position],
+    symbol: &str,
+    entry_side: OrderSide,
+) -> FixedDecimal {
+    live_position_for_side(positions, symbol, entry_side)
+        .and_then(|p| p.qty.abs().ok())
         .unwrap_or(FixedDecimal::ZERO)
+}
+
+fn floor_option_qty(asset_class: &AssetClass, qty: FixedDecimal) -> FixedDecimal {
+    if *asset_class == AssetClass::UsOption && !qty.is_whole_integer() {
+        let whole = qty.to_f64().floor().max(0.0) as i64;
+        FixedDecimal::from_i64(whole).unwrap_or(FixedDecimal::ZERO)
+    } else {
+        qty.max_val(FixedDecimal::ZERO)
+    }
+}
+
+fn record_exit_fill(plan: &mut GatewayPendingExitPlan, order_id: &str, filled_qty: FixedDecimal) {
+    let clean = order_id.trim();
+    if clean.is_empty() || !filled_qty.is_positive() {
+        return;
+    }
+    let entry = plan
+        .exited_order_filled_qty
+        .entry(clean.to_string())
+        .or_insert(FixedDecimal::ZERO);
+    if filled_qty > *entry {
+        *entry = filled_qty;
+    }
+}
+
+fn total_exited_qty(plan: &GatewayPendingExitPlan) -> FixedDecimal {
+    plan.exited_order_filled_qty
+        .values()
+        .copied()
+        .fold(FixedDecimal::ZERO, |acc, q| acc.saturating_add(q))
+}
+
+fn remaining_unexited_plan_qty(plan: &GatewayPendingExitPlan, live_qty: FixedDecimal) -> FixedDecimal {
+    let exited = total_exited_qty(plan);
+    let base = if plan.filled_qty.is_positive() {
+        plan.filled_qty
+    } else {
+        live_qty
+    };
+    let rem = base.checked_sub(exited).unwrap_or(FixedDecimal::ZERO);
+    floor_option_qty(&plan.asset_class, rem.min_val(live_qty))
+}
+
+fn entry_is_incomplete(plan: &GatewayPendingExitPlan) -> bool {
+    plan.entry_qty.is_positive() && plan.filled_qty < plan.entry_qty
+}
+
+fn unrelated_open_closing_qty_for_plan(
+    plan: &GatewayPendingExitPlan,
+    all_orders: &[Order],
+    active_primary_id: Option<&str>,
+    expected_cid: Option<&str>,
+) -> FixedDecimal {
+    let exit_side = exit_side_for_entry(plan.entry_side);
+    let exclude_id = active_primary_id.or(plan.primary_exit_order_id.as_deref());
+    let filtered: Vec<Order> = all_orders
+        .iter()
+        .filter(|o| {
+            let oid = o.id.trim();
+            if exclude_id.is_some_and(|ex| !ex.is_empty() && ex.trim() == oid) {
+                // Retain the primary order when it participates in an OCO/bracket sibling group so
+                // `sibling_deduped_open_closing_qty` can resolve and exclude its sibling group.
+                return true;
+            }
+            if plan.armed_exit_order_ids.iter().any(|id| id.trim() == oid) {
+                return false;
+            }
+            let cid = o.client_order_id.trim();
+            cid.is_empty()
+                || !(expected_cid.is_some_and(|c| c == cid)
+                    || plan.pending_stop_replace_cid.as_deref() == Some(cid)
+                    || plan.pending_resize_replace_cid.as_deref() == Some(cid))
+        })
+        .cloned()
+        .collect();
+    gateway_core::policy::sibling_deduped_open_closing_qty(
+        &filtered,
+        exclude_id,
+        &plan.asset_class,
+        &plan.symbol,
+        exit_side,
+    )
 }
 
 fn compute_retry_backoff_ms(base_ms: u64, retry_count: u32, plan_id: &str) -> i64 {
@@ -723,13 +893,78 @@ async fn reset_plan_awaiting_fill(
     plan.armed_exit_order_ids.clear();
     plan.exit_covered_qty = FixedDecimal::ZERO;
     plan.exit_revision = plan.exit_revision.saturating_add(1);
+    plan.zero_position_polls = 0;
     plan.software_stop_triggered = false;
     plan.last_stop_reprice_at_utc = None;
     plan.pending_stop_replace_cid = None;
     plan.pending_resize_replace_cid = None;
     plan.status = GatewayExitPlanStatus::AwaitingFill;
-    let _ = state.exit_plans.lock().await.upsert(plan);
+    upsert_plan_logged(state, plan, "reset_awaiting_fill").await;
     Vec::new()
+}
+
+async fn complete_or_defer_zero_position(
+    state: &GatewayState,
+    mut plan: GatewayPendingExitPlan,
+    entry_still_open: bool,
+    confirmed_exit_filled: bool,
+    context: &str,
+) -> Vec<String> {
+    if entry_still_open {
+        return reset_plan_awaiting_fill(state, plan).await;
+    }
+    if !confirmed_exit_filled {
+        plan.zero_position_polls = plan.zero_position_polls.saturating_add(1);
+        if plan.zero_position_polls < ZERO_POSITION_COMPLETE_GRACE_POLLS {
+            let polls = plan.zero_position_polls;
+            mark_plan_retry_pending(
+                state,
+                &mut plan,
+                format!(
+                    "live position is 0 after fill (grace poll {polls}/{ZERO_POSITION_COMPLETE_GRACE_POLLS}); deferring completion for broker eventual consistency"
+                ),
+            );
+            upsert_plan_logged(state, plan, context).await;
+            return Vec::new();
+        }
+    }
+    plan.primary_exit_order_id = None;
+    plan.armed_exit_order_ids.clear();
+    plan.exit_covered_qty = FixedDecimal::ZERO;
+    plan.zero_position_polls = 0;
+    plan.status = GatewayExitPlanStatus::Completed;
+    upsert_plan_logged(state, plan, context).await;
+    Vec::new()
+}
+
+fn apply_placed_exit_status(
+    plan: &mut GatewayPendingExitPlan,
+    order: &Order,
+    fallback_qty: FixedDecimal,
+) {
+    if order.status == OrderStatus::Filled {
+        let filled = if order.filled_qty.is_positive() {
+            order.filled_qty
+        } else {
+            order.qty.unwrap_or(fallback_qty)
+        };
+        record_exit_fill(plan, &order.id, filled);
+        if entry_is_incomplete(plan) {
+            plan.primary_exit_order_id = None;
+            plan.armed_exit_order_ids.clear();
+            plan.exit_covered_qty = FixedDecimal::ZERO;
+            plan.exit_revision = plan.exit_revision.saturating_add(1);
+            plan.software_stop_triggered = false;
+            plan.last_stop_reprice_at_utc = None;
+            plan.status = GatewayExitPlanStatus::AwaitingFill;
+        } else {
+            plan.status = GatewayExitPlanStatus::Completed;
+        }
+    } else if entry_is_incomplete(plan) {
+        plan.status = GatewayExitPlanStatus::PartiallyArmed;
+    } else {
+        plan.status = GatewayExitPlanStatus::Armed;
+    }
 }
 
 async fn adopt_replaced_exit_order(
@@ -752,14 +987,15 @@ async fn adopt_replaced_exit_order(
     }
     plan.exit_revision = replace_rev;
     plan.retry_count = 0;
+    plan.zero_position_polls = 0;
     plan.next_retry_at_utc = None;
     plan.last_error = None;
-    plan.status = if plan.entry_qty.is_positive() && plan.filled_qty < plan.entry_qty {
+    plan.status = if entry_is_incomplete(plan) {
         GatewayExitPlanStatus::PartiallyArmed
     } else {
         GatewayExitPlanStatus::Armed
     };
-    let _ = state.exit_plans.lock().await.upsert(plan.clone());
+    upsert_plan_logged(state, plan.clone(), "adopt_replaced_exit").await;
     plan.armed_exit_order_ids.clone()
 }
 
@@ -843,6 +1079,7 @@ async fn probe_canceled_pending_replace(
     meta: PendingReplaceMeta<'_>,
     entry_still_open: bool,
     live_qty: FixedDecimal,
+    target_exit_qty: &mut FixedDecimal,
 ) -> Option<Vec<String>> {
     let clear_cid = |p: &mut GatewayPendingExitPlan| {
         if meta.is_software_stop {
@@ -853,22 +1090,23 @@ async fn probe_canceled_pending_replace(
     };
     let kind_label = if meta.is_software_stop { "stop" } else { "resize" };
     match plugin.get_order_by_client_id(meta.replace_cid).await {
-        Ok(Some(rep)) if !rep.status.is_terminal() => {
-            Some(
-                adopt_replaced_exit_order(
-                    state,
-                    plan,
-                    &rep,
-                    meta.replace_rev,
-                    meta.fallback_qty,
-                    meta.is_software_stop,
-                )
-                .await,
+        Ok(Some(rep)) if !rep.status.is_terminal() => Some(
+            adopt_replaced_exit_order(
+                state,
+                plan,
+                &rep,
+                meta.replace_rev,
+                meta.fallback_qty,
+                meta.is_software_stop,
             )
-        }
+            .await,
+        ),
         Ok(Some(rep)) if rep.status == OrderStatus::Filled => {
             clear_cid(plan);
-            if live_qty > rep.filled_qty {
+            record_exit_fill(plan, &rep.id, rep.filled_qty);
+            let remaining = remaining_unexited_plan_qty(plan, live_qty);
+            *target_exit_qty = (*target_exit_qty).min_val(remaining);
+            if remaining.is_positive() && live_qty > rep.filled_qty {
                 if meta.is_software_stop {
                     plan.software_stop_triggered = true;
                 }
@@ -883,12 +1121,13 @@ async fn probe_canceled_pending_replace(
                 plan.armed_exit_order_ids.clear();
                 plan.exit_covered_qty = FixedDecimal::ZERO;
                 plan.exit_revision = plan.exit_revision.saturating_add(2);
+                plan.zero_position_polls = 0;
                 plan.software_stop_triggered = false;
                 plan.last_stop_reprice_at_utc = None;
                 plan.pending_stop_replace_cid = None;
                 plan.pending_resize_replace_cid = None;
                 plan.status = GatewayExitPlanStatus::AwaitingFill;
-                let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                upsert_plan_logged(state, plan.clone(), "probe_replace_filled_open_entry").await;
                 return Some(Vec::new());
             }
             let rep_id = rep.id.clone();
@@ -907,11 +1146,18 @@ async fn probe_canceled_pending_replace(
                     rep.filled_qty
                 ),
             );
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            upsert_plan_logged(state, plan.clone(), "probe_replace_filled_defer").await;
             Some(Vec::new())
         }
-        Ok(_) => {
+        Ok(other) => {
             clear_cid(plan);
+            if let Some(ref rep) = other {
+                if rep.filled_qty.is_positive() {
+                    record_exit_fill(plan, &rep.id, rep.filled_qty);
+                    let remaining = remaining_unexited_plan_qty(plan, live_qty);
+                    *target_exit_qty = (*target_exit_qty).min_val(remaining);
+                }
+            }
             if meta.is_software_stop {
                 plan.software_stop_triggered = true;
             }
@@ -919,6 +1165,18 @@ async fn probe_canceled_pending_replace(
             plan.primary_exit_order_id = None;
             plan.armed_exit_order_ids.clear();
             plan.exit_covered_qty = FixedDecimal::ZERO;
+            if !target_exit_qty.is_positive() {
+                return Some(
+                    complete_or_defer_zero_position(
+                        state,
+                        plan.clone(),
+                        entry_still_open,
+                        true,
+                        "probe_replace_partial_done",
+                    )
+                    .await,
+                );
+            }
             None
         }
         Err(err) => {
@@ -930,7 +1188,7 @@ async fn probe_canceled_pending_replace(
                     meta.replace_cid
                 ),
             );
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            upsert_plan_logged(state, plan.clone(), "probe_replace_err").await;
             Some(plan.armed_exit_order_ids.clone())
         }
     }
@@ -946,7 +1204,7 @@ async fn handle_canceled_primary_exit(
     prev_order: Option<&Order>,
     entry_still_open: bool,
     live_qty: FixedDecimal,
-    target_exit_qty: FixedDecimal,
+    target_exit_qty: &mut FixedDecimal,
 ) -> Option<Vec<String>> {
     let mut probed_any = false;
     for (pending_cid, is_software_stop) in [
@@ -958,7 +1216,7 @@ async fn handle_canceled_primary_exit(
             let meta = PendingReplaceMeta {
                 replace_cid: &pending_cid,
                 replace_rev: plan.exit_revision.saturating_add(1),
-                fallback_qty: target_exit_qty,
+                fallback_qty: *target_exit_qty,
                 is_software_stop,
             };
             if let Some(ids) = probe_canceled_pending_replace(
@@ -968,6 +1226,7 @@ async fn handle_canceled_primary_exit(
                 meta,
                 entry_still_open,
                 live_qty,
+                target_exit_qty,
             )
             .await
             {
@@ -978,9 +1237,47 @@ async fn handle_canceled_primary_exit(
     if probed_any {
         return None;
     }
+    if let Some(prev) = prev_order {
+        if prev.filled_qty.is_positive() {
+            record_exit_fill(plan, &prev.id, prev.filled_qty);
+            let remaining = remaining_unexited_plan_qty(plan, live_qty);
+            *target_exit_qty = (*target_exit_qty).min_val(remaining);
+        }
+        // An externally replaced exit maps to `OrderStatus::Canceled` with `raw_status == "replaced"`.
+        // Do NOT permanently abandon/cancel the plan; clear the stale primary ID, bump revision,
+        // and defer one cycle so broker open orders reflect the replacement without duplicating it.
+        if prev.raw_status.trim().eq_ignore_ascii_case("replaced") {
+            let prev_id = prev.id.clone();
+            plan.exit_revision = plan.exit_revision.saturating_add(1);
+            plan.primary_exit_order_id = None;
+            plan.armed_exit_order_ids.clear();
+            plan.exit_covered_qty = FixedDecimal::ZERO;
+            mark_plan_retry_pending(
+                state,
+                plan,
+                format!(
+                    "tracked exit order {prev_id} was externally replaced (raw_status=replaced); deferring reconciliation"
+                ),
+            );
+            upsert_plan_logged(state, plan.clone(), "externally_replaced_exit").await;
+            return Some(Vec::new());
+        }
+    }
     if plan.software_stop_triggered
         && prev_order.is_some_and(|o| o.client_order_id.starts_with("exit_tp_"))
     {
+        if !target_exit_qty.is_positive() {
+            return Some(
+                complete_or_defer_zero_position(
+                    state,
+                    plan.clone(),
+                    entry_still_open,
+                    true,
+                    "canceled_tp_filled_done",
+                )
+                .await,
+            );
+        }
         plan.exit_revision = plan.exit_revision.saturating_add(1);
         plan.primary_exit_order_id = None;
         plan.armed_exit_order_ids.clear();
@@ -989,7 +1286,7 @@ async fn handle_canceled_primary_exit(
     }
     plan.status = GatewayExitPlanStatus::Canceled;
     plan.exit_covered_qty = FixedDecimal::ZERO;
-    let _ = state.exit_plans.lock().await.upsert(plan.clone());
+    upsert_plan_logged(state, plan.clone(), "primary_exit_canceled").await;
     Some(Vec::new())
 }
 
@@ -1013,8 +1310,8 @@ async fn evaluate_software_stop_session(
     qty: FixedDecimal,
     stop_limit_preview: Option<FixedDecimal>,
 ) -> SoftwareStopSessionCheck {
+    let enforced = state.config.enforce_market_hours || plugin.has_explicit_clock_override();
     if plan.asset_class == AssetClass::UsOption {
-        let enforced = state.config.enforce_market_hours || plugin.has_explicit_clock_override();
         return match plugin.get_clock().await {
             Ok(clock) if clock.can_trade_options && clock.is_open => {
                 SoftwareStopSessionCheck::Ready {
@@ -1080,6 +1377,11 @@ async fn evaluate_software_stop_session(
                 }
             }
         }
+        Err(e) if enforced => {
+            SoftwareStopSessionCheck::ClockUnavailableRetry {
+                reason: format!("get_clock failed for equity software stop: {e}"),
+            }
+        }
         Err(_) => SoftwareStopSessionCheck::Ready {
             // Never silently downgrade to blind Market when session clock is unavailable.
             use_extended_hours_stop: false,
@@ -1096,6 +1398,7 @@ fn build_software_stop_order_request(
     use_extended_hours_stop: bool,
     force_limit_order: bool,
 ) -> Option<OrderRequest> {
+    let exit_side = exit_side_for_entry(plan.entry_side);
     let needs_limit = plan.asset_class == AssetClass::UsOption
         || plan.stop_loss_limit_price.is_some()
         || use_extended_hours_stop
@@ -1117,7 +1420,7 @@ fn build_software_stop_order_request(
         plugin_id: Some(plan.plugin_id.clone()),
         symbol: plan.symbol.clone(),
         asset_class: Some(plan.asset_class.clone()),
-        side: OrderSide::Sell,
+        side: exit_side,
         order_type: if stop_limit_px.is_some() {
             OrderType::Limit
         } else {
@@ -1133,7 +1436,7 @@ fn build_software_stop_order_request(
         trail_price: None,
         extended_hours: effective_ext,
         client_order_id: stop_cid,
-        position_intent: Some(PositionIntent::SellToClose),
+        position_intent: Some(exit_position_intent(exit_side)),
         take_profit: None,
         stop_loss: None,
         reference_price: stop_limit_px.or(live_mark),
@@ -1221,10 +1524,44 @@ fn collect_active_child_leg_ids(entry_order_id: &str, all_orders: &[Order]) -> V
     ids
 }
 
+async fn abort_rearm_on_cancel_fill(
+    state: &GatewayState,
+    mut plan: GatewayPendingExitPlan,
+    found: &Order,
+    context: &str,
+) -> Vec<String> {
+    let filled = if found.filled_qty.is_positive() {
+        found.filled_qty
+    } else if found.status == OrderStatus::Filled {
+        found.qty.unwrap_or(FixedDecimal::ZERO)
+    } else {
+        FixedDecimal::ZERO
+    };
+    record_exit_fill(&mut plan, &found.id, filled);
+    plan.primary_exit_order_id = if found.status == OrderStatus::Canceled {
+        None
+    } else {
+        Some(found.id.clone())
+    };
+    plan.armed_exit_order_ids.clear();
+    plan.exit_covered_qty = FixedDecimal::ZERO;
+    mark_plan_retry_pending(
+        state,
+        &mut plan,
+        format!(
+            "exit order {} had fill activity during cancel (status={:?}, filled_qty={}); aborting re-arm pending position reconciliation",
+            found.id, found.status, found.filled_qty
+        ),
+    );
+    upsert_plan_logged(state, plan, context).await;
+    Vec::new()
+}
+
 /// Core idempotent arm / upsize / re-arm execution for a single [`GatewayPendingExitPlan`].
 ///
-/// Always clamps exit quantity `<= live broker position_qty` and probes `get_order_by_client_id`
-/// on timeout/retry so duplicate sells are impossible.
+/// Always clamps exit quantity `<= live broker position_qty` (for both long and short entries,
+/// minus any unrelated open closing orders on the symbol) and probes `get_order_by_client_id`
+/// on timeout/retry so duplicate exits are impossible.
 pub async fn arm_or_upsize_exit_for_plan(
     state: &GatewayState,
     plugin: &Arc<dyn BrokerPlugin>,
@@ -1257,15 +1594,15 @@ pub async fn arm_or_upsize_exit_for_plan(
     }
 
     // 1. Fetch live broker positions and orders for this symbol.
-    let positions = match plugin.list_positions().await {
+    let mut positions = match plugin.list_positions().await {
         Ok(p) => p,
         Err(e) => {
             mark_plan_retry_pending(state, &mut plan, format!("list_positions failed: {e}"));
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            upsert_plan_logged(state, plan.clone(), "list_positions_err").await;
             return plan.armed_exit_order_ids;
         }
     };
-    let all_orders = match plugin
+    let mut all_orders = match plugin
         .list_orders(&OrderFilter {
             status: Some("all".to_string()),
             limit: Some(250),
@@ -1276,7 +1613,7 @@ pub async fn arm_or_upsize_exit_for_plan(
         Ok(o) => o,
         Err(e) => {
             mark_plan_retry_pending(state, &mut plan, format!("list_orders failed: {e}"));
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            upsert_plan_logged(state, plan.clone(), "list_orders_err").await;
             return plan.armed_exit_order_ids;
         }
     };
@@ -1316,7 +1653,7 @@ pub async fn arm_or_upsize_exit_for_plan(
         ) && plan.filled_qty.is_zero()
         {
             plan.status = GatewayExitPlanStatus::Canceled;
-            let _ = state.exit_plans.lock().await.upsert(plan);
+            upsert_plan_logged(state, plan, "entry_terminal_zero_fill").await;
             return Vec::new();
         }
         if plan.status == GatewayExitPlanStatus::Submitting {
@@ -1331,7 +1668,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                 plan.last_error = Some(
                     "write-ahead entry order not found on broker after grace window".to_string(),
                 );
-                let _ = state.exit_plans.lock().await.upsert(plan);
+                upsert_plan_logged(state, plan, "submitting_orphan_expired").await;
                 return Vec::new();
             }
         }
@@ -1343,41 +1680,59 @@ pub async fn arm_or_upsize_exit_for_plan(
         }
     }
 
-    // 3. Check live broker position quantity — NEVER oversell or go short!
-    let live_pos = live_long_position(&positions, &plan.symbol);
-    let live_qty = live_pos.map(|p| p.qty).unwrap_or(FixedDecimal::ZERO);
+    // 3. Check live broker position quantity matching `plan.entry_side` (positive for Buy, negative for Sell).
+    let live_pos = live_position_for_side(&positions, &plan.symbol, plan.entry_side);
+    let mut live_qty = live_pos
+        .and_then(|p| p.qty.abs().ok())
+        .unwrap_or(FixedDecimal::ZERO);
+
+    if live_qty.is_positive() {
+        plan.zero_position_polls = 0;
+        plan.position_seen_live = true;
+    }
 
     if plan.filled_qty.is_zero() && live_qty.is_zero() {
-        let _ = state.exit_plans.lock().await.upsert(plan.clone());
+        upsert_plan_logged(state, plan.clone(), "awaiting_first_fill").await;
         return plan.armed_exit_order_ids;
     }
     let entry_still_open = entry_order
         .as_ref()
-        .is_some_and(|e| !e.status.is_terminal());
+        .map_or(entry_is_incomplete(&plan), |e| !e.status.is_terminal());
     if plan.filled_qty.is_positive() && live_qty.is_zero() {
-        // Only mark Completed if the entry order is terminal (or no remaining entry qty open).
-        // If an early partial fill sold out while the rest of the entry order is still open,
-        // keep the plan alive so future partial fills of the same entry still get armed!
-        if entry_still_open {
-            return reset_plan_awaiting_fill(state, plan).await;
-        }
-        // Position has been fully closed (e.g. exit filled or closed externally).
-        plan.status = GatewayExitPlanStatus::Completed;
-        plan.exit_covered_qty = FixedDecimal::ZERO;
-        let _ = state.exit_plans.lock().await.upsert(plan);
-        return Vec::new();
+        // Only mark Completed immediately if a tracked exit order is confirmed Filled; otherwise
+        // allow a bounded grace period so broker eventual consistency right after an entry fill
+        // does not prematurely drop exit protection.
+        let has_confirmed_filled_exit = plan
+            .primary_exit_order_id
+            .as_deref()
+            .and_then(|id| find_order_recursive(&all_orders, id))
+            .is_some_and(|o| o.status == OrderStatus::Filled)
+            || plan.armed_exit_order_ids.iter().any(|id| {
+                find_order_recursive(&all_orders, id)
+                    .is_some_and(|o| o.status == OrderStatus::Filled)
+            });
+        return complete_or_defer_zero_position(
+            state,
+            plan,
+            entry_still_open,
+            has_confirmed_filled_exit,
+            "step3_zero_live_qty",
+        )
+        .await;
     }
 
-    let mut target_exit_qty = if plan.filled_qty.is_positive() {
-        plan.filled_qty.min_val(live_qty)
-    } else {
-        live_qty
-    };
-    if plan.asset_class == AssetClass::UsOption && !target_exit_qty.is_whole_integer() {
-        let whole = target_exit_qty.to_f64().floor() as i64;
-        target_exit_qty = FixedDecimal::from_i64(whole).unwrap_or(FixedDecimal::ZERO);
-    }
+    let mut target_exit_qty = remaining_unexited_plan_qty(&plan, live_qty);
     if !target_exit_qty.is_positive() {
+        if plan.filled_qty.is_positive() && total_exited_qty(&plan) >= plan.filled_qty {
+            return complete_or_defer_zero_position(
+                state,
+                plan,
+                entry_still_open,
+                true,
+                "step3_plan_fully_exited",
+            )
+            .await;
+        }
         return plan.armed_exit_order_ids;
     }
 
@@ -1393,11 +1748,15 @@ pub async fn arm_or_upsize_exit_for_plan(
             let child_ids = collect_active_child_leg_ids(entry_id, &all_orders);
             plan.armed_exit_order_ids = child_ids.clone();
             plan.exit_covered_qty = target_exit_qty;
-            plan.status = GatewayExitPlanStatus::Armed;
+            plan.status = if entry_is_incomplete(&plan) {
+                GatewayExitPlanStatus::PartiallyArmed
+            } else {
+                GatewayExitPlanStatus::Armed
+            };
             plan.retry_count = 0;
             plan.next_retry_at_utc = None;
             plan.last_error = None;
-            let _ = state.exit_plans.lock().await.upsert(plan);
+            upsert_plan_logged(state, plan, "native_child_legs_detected").await;
             return child_ids;
         }
     }
@@ -1423,26 +1782,28 @@ pub async fn arm_or_upsize_exit_for_plan(
         .cloned();
 
     // Check tracked `primary_exit_order_id` terminal status FIRST before falling back to `expected_cid`
-    // so an explicitly-canceled AI-replaced exit order is never overridden by an older replaced v1 order!
+    // so an explicitly-canceled or filled AI-replaced exit order is never overridden by an older v1 order!
     let mut skip_expected_cid_probe = false;
     if active_primary.is_none() {
         if let Some(prev_id) = plan.primary_exit_order_id.clone() {
             if let Some(prev_order) = find_order_recursive(&all_orders, &prev_id) {
-                if prev_order.status == OrderStatus::Canceled {
-                    if let Some(done_ids) = handle_canceled_primary_exit(
-                        state,
-                        plugin,
-                        &mut plan,
-                        Some(prev_order),
-                        entry_still_open,
-                        live_qty,
-                        target_exit_qty,
-                    )
-                    .await
-                    {
-                        return done_ids;
-                    }
+                if prev_order.status.is_terminal() {
                     skip_expected_cid_probe = true;
+                    if prev_order.status == OrderStatus::Canceled {
+                        if let Some(done_ids) = handle_canceled_primary_exit(
+                            state,
+                            plugin,
+                            &mut plan,
+                            Some(prev_order),
+                            entry_still_open,
+                            live_qty,
+                            &mut target_exit_qty,
+                        )
+                        .await
+                        {
+                            return done_ids;
+                        }
+                    }
                 }
             }
         }
@@ -1450,31 +1811,80 @@ pub async fn arm_or_upsize_exit_for_plan(
 
     // If not in open_orders, probe broker `get_order_by_client_id` to catch ambiguous timeouts!
     if active_primary.is_none() && !skip_expected_cid_probe {
-        if let Ok(Some(by_cid)) = plugin.get_order_by_client_id(&expected_cid).await {
-            if !by_cid.status.is_terminal() {
-                info!(
-                    plan_id = %plan.plan_id,
-                    symbol = %plan.symbol,
-                    adopted_order_id = %by_cid.id,
-                    client_order_id = %expected_cid,
-                    "adopted already-accepted exit order by deterministic client_order_id"
+        match plugin.get_order_by_client_id(&expected_cid).await {
+            Ok(Some(by_cid)) => {
+                if !by_cid.status.is_terminal() {
+                    info!(
+                        plan_id = %plan.plan_id,
+                        symbol = %plan.symbol,
+                        adopted_order_id = %by_cid.id,
+                        client_order_id = %expected_cid,
+                        "adopted already-accepted exit order by deterministic client_order_id"
+                    );
+                    active_primary = Some(by_cid);
+                } else if matches!(
+                    by_cid.status,
+                    OrderStatus::Expired
+                        | OrderStatus::Canceled
+                        | OrderStatus::Rejected
+                        | OrderStatus::Filled
+                ) {
+                    if by_cid.status == OrderStatus::Filled || by_cid.filled_qty.is_positive() {
+                        let filled = if by_cid.filled_qty.is_positive() {
+                            by_cid.filled_qty
+                        } else {
+                            by_cid.qty.unwrap_or(FixedDecimal::ZERO)
+                        };
+                        record_exit_fill(&mut plan, &by_cid.id, filled);
+                        let rem = remaining_unexited_plan_qty(&plan, live_qty);
+                        if !rem.is_positive() {
+                            return complete_or_defer_zero_position(
+                                state,
+                                plan,
+                                entry_still_open,
+                                true,
+                                "by_cid_filled_done",
+                            )
+                            .await;
+                        }
+                        target_exit_qty = target_exit_qty.min_val(rem);
+                    }
+                    // Previous revision reached terminal state while remaining plan qty is still open:
+                    // bump revision so we can cleanly re-arm (e.g. next-day option DAY expiration).
+                    plan.exit_revision = plan.exit_revision.saturating_add(1);
+                    plan.primary_exit_order_id = None;
+                    plan.armed_exit_order_ids.clear();
+                    plan.exit_covered_qty = FixedDecimal::ZERO;
+                }
+            }
+            Ok(None) | Err(GatewayError::NotFound(_)) => {}
+            Err(e) => {
+                mark_plan_retry_pending(
+                    state,
+                    &mut plan,
+                    format!("get_order_by_client_id({expected_cid}) failed: {e}"),
                 );
-                active_primary = Some(by_cid);
-            } else if matches!(
-                by_cid.status,
-                OrderStatus::Expired
-                    | OrderStatus::Canceled
-                    | OrderStatus::Rejected
-                    | OrderStatus::Filled
-            ) {
-                // Previous revision reached terminal state while position is still open:
-                // bump revision so we can cleanly re-arm (e.g. next-day option DAY expiration).
-                plan.exit_revision = plan.exit_revision.saturating_add(1);
-                plan.primary_exit_order_id = None;
-                plan.exit_covered_qty = FixedDecimal::ZERO;
+                upsert_plan_logged(state, plan.clone(), "probe_expected_cid_err").await;
+                return plan.armed_exit_order_ids;
             }
         }
     }
+
+    // Cross-owner coverage: subtract ALL unrelated open closing orders on `plan.symbol` so
+    // gateway never submits duplicate exits on top of agent-owned exits or sibling lots.
+    let unrelated_open_qty = unrelated_open_closing_qty_for_plan(
+        &plan,
+        &all_orders,
+        active_primary.as_ref().map(|o| o.id.as_str()),
+        Some(&expected_cid),
+    );
+    let available_live_qty = floor_option_qty(
+        &plan.asset_class,
+        live_qty
+            .checked_sub(unrelated_open_qty)
+            .unwrap_or(FixedDecimal::ZERO),
+    );
+    target_exit_qty = floor_option_qty(&plan.asset_class, target_exit_qty.min_val(available_live_qty));
 
     // 6. Active resting exit exists -> check for software stop trigger or partial-fill upsizing!
     if let Some(active) = active_primary {
@@ -1507,7 +1917,8 @@ pub async fn arm_or_upsize_exit_for_plan(
                                 plan.pending_resize_replace_cid = None;
                             }
                             plan.exit_revision = plan.exit_revision.saturating_add(1);
-                            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                            upsert_plan_logged(state, plan.clone(), "clear_inplace_replace_cid")
+                                .await;
                         }
                         Ok(None) => {
                             if is_stop {
@@ -1515,7 +1926,8 @@ pub async fn arm_or_upsize_exit_for_plan(
                             } else {
                                 plan.pending_resize_replace_cid = None;
                             }
-                            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                            upsert_plan_logged(state, plan.clone(), "clear_missing_replace_cid")
+                                .await;
                         }
                         Ok(Some(rep))
                             if rep.status.is_terminal() && rep.status != OrderStatus::Filled =>
@@ -1526,7 +1938,8 @@ pub async fn arm_or_upsize_exit_for_plan(
                                 plan.pending_resize_replace_cid = None;
                             }
                             plan.exit_revision = plan.exit_revision.saturating_add(1);
-                            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                            upsert_plan_logged(state, plan.clone(), "clear_terminal_replace_cid")
+                                .await;
                         }
                         _ => {}
                     }
@@ -1540,15 +1953,21 @@ pub async fn arm_or_upsize_exit_for_plan(
             .unwrap_or(FixedDecimal::ZERO);
 
         // Software-OCO stop monitoring for options / non-OCO equities:
-        // If live mark <= stop_loss_price while position is open and market allows trading,
-        // cancel the resting TP order first, verify terminal, re-read live qty, and submit protective stop exit!
-        // Never re-trigger once `software_stop_triggered` is set or while an `exit_sl_*` stop order is active.
+        // If live mark crosses stop_loss_price (`<= sl` for long, `>= sl` for short) while position
+        // is open and market allows trading, cancel the resting TP order first, verify terminal
+        // without fill activity, re-read live qty, and submit protective stop exit!
         let is_software_stop_active =
             plan.software_stop_triggered || active.client_order_id.starts_with("exit_sl_");
         let needs_software_stop = !is_software_stop_active
             && !matches!(active.order_class, OrderClass::Oco | OrderClass::Bracket)
             && plan.stop_loss_price.is_some_and(|sl| {
-                live_pos.is_some_and(|p| p.current_price.is_positive() && p.current_price <= sl)
+                live_pos.is_some_and(|p| {
+                    p.current_price.is_positive()
+                        && match plan.entry_side {
+                            OrderSide::Buy => p.current_price <= sl,
+                            OrderSide::Sell => p.current_price >= sl,
+                        }
+                })
             });
         if needs_software_stop {
             let stop_limit_preview = plan.stop_loss_limit_price.or_else(|| {
@@ -1560,147 +1979,205 @@ pub async fn arm_or_upsize_exit_for_plan(
                 state,
                 plugin,
                 &plan,
-                target_exit_qty,
+                target_exit_qty.max_val(remaining_covered.min_val(live_qty)),
                 stop_limit_preview,
             )
             .await;
-            if let SoftwareStopSessionCheck::Ready {
-                use_extended_hours_stop,
-                force_limit_order,
-            } = session_check
-            {
-                if let Err(e) = plugin.cancel_order(&active.id).await {
-                    mark_plan_retry_pending(
-                        state,
-                        &mut plan,
-                        format!("software stop cancel of TP {} failed: {e}", active.id),
-                    );
-                    let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            match session_check {
+                SoftwareStopSessionCheck::ClockUnavailableRetry { reason } => {
+                    mark_plan_retry_pending(state, &mut plan, reason);
+                    upsert_plan_logged(state, plan.clone(), "software_stop_clock_unavailable")
+                        .await;
                     return plan.armed_exit_order_ids;
                 }
-                plan.software_stop_triggered = true;
-                let _ = state.exit_plans.lock().await.upsert(plan.clone());
-
-                if let Err(wait_err) =
-                    wait_for_order_terminal(plugin.as_ref(), &active.id, &plan.symbol).await
-                {
-                    mark_plan_retry_pending(
-                        state,
-                        &mut plan,
-                        format!("software stop cancel did not confirm terminal: {wait_err}"),
-                    );
-                    let _ = state.exit_plans.lock().await.upsert(plan.clone());
-                    return plan.armed_exit_order_ids;
-                }
-                plan.exit_revision = plan.exit_revision.saturating_add(1);
-                plan.primary_exit_order_id = None;
-                plan.armed_exit_order_ids.clear();
-                plan.exit_covered_qty = FixedDecimal::ZERO;
-                let _ = state.exit_plans.lock().await.upsert(plan.clone());
-
-                let fresh_positions = match plugin.list_positions().await {
-                    Ok(p) => p,
-                    Err(pos_err) => {
-                        mark_plan_retry_pending(
-                            state,
-                            &mut plan,
-                            format!("list_positions after software stop cancel failed: {pos_err}"),
-                        );
-                        let _ = state.exit_plans.lock().await.upsert(plan.clone());
-                        return plan.armed_exit_order_ids;
-                    }
-                };
-                let fresh_qty = live_long_qty(&fresh_positions, &plan.symbol);
-                if !fresh_qty.is_positive() {
-                    if entry_still_open {
-                        return reset_plan_awaiting_fill(state, plan).await;
-                    }
-                    plan.status = GatewayExitPlanStatus::Completed;
-                    plan.exit_covered_qty = FixedDecimal::ZERO;
-                    let _ = state.exit_plans.lock().await.upsert(plan);
-                    return Vec::new();
-                }
-                let stop_qty = target_exit_qty.min_val(fresh_qty);
-                let stop_cid = deterministic_gateway_exit_client_order_id(
-                    plan.idempotency_key(),
-                    "sl",
-                    plan.exit_revision,
-                );
-                let live_mark = live_long_position(&fresh_positions, &plan.symbol)
-                    .map(|p| p.current_price)
-                    .filter(|p| p.is_positive())
-                    .or_else(|| {
-                        live_pos
-                            .map(|p| p.current_price)
-                            .filter(|p| p.is_positive())
-                    });
-                let Some(stop_req) = build_software_stop_order_request(
-                    &plan,
-                    stop_qty,
-                    stop_cid,
-                    live_mark,
+                SoftwareStopSessionCheck::DeferClosed { .. } => {}
+                SoftwareStopSessionCheck::Ready {
                     use_extended_hours_stop,
                     force_limit_order,
-                ) else {
-                    mark_plan_retry_pending(
-                        state,
-                        &mut plan,
-                        "software stop limit order requires stop_loss_limit_price or positive live mark"
-                            .to_string(),
-                    );
-                    let _ = state.exit_plans.lock().await.upsert(plan.clone());
-                    return plan.armed_exit_order_ids;
-                };
-                let wire_stop = match plugin.customize_wire_order(&stop_req) {
-                    Ok(w) => w,
-                    Err(e) => {
+                } => {
+                    if let Err(e) = plugin.cancel_order(&active.id).await {
                         mark_plan_retry_pending(
                             state,
                             &mut plan,
-                            format!("software stop customize_wire_order failed: {e}"),
+                            format!("software stop cancel of TP {} failed: {e}", active.id),
                         );
-                        let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                        upsert_plan_logged(state, plan.clone(), "software_stop_cancel_err").await;
                         return plan.armed_exit_order_ids;
                     }
-                };
-                match plugin.submit_order(&wire_stop).await {
-                    Ok(placed) => {
-                        state.seen_fills.lock().await.track_order_id(&placed.id);
-                        plan.primary_exit_order_id = Some(placed.id.clone());
-                        plan.armed_exit_order_ids = collect_order_and_leg_ids(&placed);
-                        plan.exit_covered_qty = stop_qty;
-                        plan.last_stop_reprice_at_utc = Some(Utc::now().to_rfc3339());
-                        plan.status = if placed.status == OrderStatus::Filled {
-                            GatewayExitPlanStatus::Completed
+                    plan.software_stop_triggered = true;
+                    upsert_plan_logged(state, plan.clone(), "software_stop_triggered").await;
+
+                    match wait_for_order_terminal(plugin.as_ref(), &active.id, &plan.symbol).await {
+                        Ok(Some(found))
+                            if found.status == OrderStatus::Filled
+                                || found.filled_qty.is_positive() =>
+                        {
+                            return abort_rearm_on_cancel_fill(
+                                state,
+                                plan,
+                                &found,
+                                "software_stop_cancel_filled",
+                            )
+                            .await;
+                        }
+                        Err(wait_err) => {
+                            mark_plan_retry_pending(
+                                state,
+                                &mut plan,
+                                format!("software stop cancel did not confirm terminal: {wait_err}"),
+                            );
+                            upsert_plan_logged(state, plan.clone(), "software_stop_wait_err").await;
+                            return plan.armed_exit_order_ids;
+                        }
+                        Ok(_) => {}
+                    }
+                    plan.exit_revision = plan.exit_revision.saturating_add(1);
+                    plan.primary_exit_order_id = None;
+                    plan.armed_exit_order_ids.clear();
+                    plan.exit_covered_qty = FixedDecimal::ZERO;
+                    upsert_plan_logged(state, plan.clone(), "software_stop_tp_canceled").await;
+
+                    let fresh_positions = match plugin.list_positions().await {
+                        Ok(p) => p,
+                        Err(pos_err) => {
+                            mark_plan_retry_pending(
+                                state,
+                                &mut plan,
+                                format!(
+                                    "list_positions after software stop cancel failed: {pos_err}"
+                                ),
+                            );
+                            upsert_plan_logged(state, plan.clone(), "software_stop_pos_err").await;
+                            return plan.armed_exit_order_ids;
+                        }
+                    };
+                    let fresh_qty =
+                        live_abs_qty_for_side(&fresh_positions, &plan.symbol, plan.entry_side);
+                    if !fresh_qty.is_positive() {
+                        return complete_or_defer_zero_position(
+                            state,
+                            plan,
+                            entry_still_open,
+                            false,
+                            "software_stop_fresh_zero",
+                        )
+                        .await;
+                    }
+                    let fresh_orders = plugin
+                        .list_orders(&OrderFilter {
+                            status: Some("open".to_string()),
+                            limit: Some(250),
+                            symbols: vec![plan.symbol.clone()],
+                        })
+                        .await
+                        .unwrap_or_else(|_| all_orders.clone());
+                    let fresh_unrelated = unrelated_open_closing_qty_for_plan(
+                        &plan,
+                        &fresh_orders,
+                        Some(&active.id),
+                        None,
+                    );
+                    let fresh_available = floor_option_qty(
+                        &plan.asset_class,
+                        fresh_qty
+                            .checked_sub(fresh_unrelated)
+                            .unwrap_or(FixedDecimal::ZERO),
+                    );
+                    let stop_qty = floor_option_qty(
+                        &plan.asset_class,
+                        remaining_unexited_plan_qty(&plan, fresh_qty).min_val(fresh_available),
+                    );
+                    if !stop_qty.is_positive() {
+                        plan.exit_covered_qty = FixedDecimal::ZERO;
+                        plan.status = if entry_is_incomplete(&plan) {
+                            GatewayExitPlanStatus::PartiallyArmed
                         } else {
                             GatewayExitPlanStatus::Armed
                         };
-                        plan.retry_count = 0;
-                        plan.next_retry_at_utc = None;
-                        plan.last_error = None;
-                        let _ = state.exit_plans.lock().await.upsert(plan.clone());
-                        state.emit_alert(
-                            TradeAlertKind::OrderSubmitted,
-                            &plan.plugin_id,
-                            Some(plan.symbol.clone()),
-                            Some(placed.client_order_id.clone()),
-                            Some(placed.id.clone()),
-                            None,
-                            format!(
-                                "[software_oco_stop] triggered protective stop exit for {} qty={}",
-                                plan.symbol, stop_qty
-                            ),
-                        );
-                        return plan.armed_exit_order_ids;
+                        upsert_plan_logged(state, plan, "software_stop_covered_by_unrelated").await;
+                        return Vec::new();
                     }
-                    Err(e) => {
+                    let stop_cid = deterministic_gateway_exit_client_order_id(
+                        plan.idempotency_key(),
+                        "sl",
+                        plan.exit_revision,
+                    );
+                    let live_mark =
+                        live_position_for_side(&fresh_positions, &plan.symbol, plan.entry_side)
+                            .map(|p| p.current_price)
+                            .filter(|p| p.is_positive())
+                            .or_else(|| {
+                                live_pos
+                                    .map(|p| p.current_price)
+                                    .filter(|p| p.is_positive())
+                            });
+                    let Some(stop_req) = build_software_stop_order_request(
+                        &plan,
+                        stop_qty,
+                        stop_cid,
+                        live_mark,
+                        use_extended_hours_stop,
+                        force_limit_order,
+                    ) else {
                         mark_plan_retry_pending(
                             state,
                             &mut plan,
-                            format!("software stop submit failed: {e}"),
+                            "software stop limit order requires stop_loss_limit_price or positive live mark"
+                                .to_string(),
                         );
-                        let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                        upsert_plan_logged(state, plan.clone(), "software_stop_no_limit").await;
                         return plan.armed_exit_order_ids;
+                    };
+                    let wire_stop = match plugin.customize_wire_order(&stop_req) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            mark_plan_retry_pending(
+                                state,
+                                &mut plan,
+                                format!("software stop customize_wire_order failed: {e}"),
+                            );
+                            upsert_plan_logged(state, plan.clone(), "software_stop_customize_err")
+                                .await;
+                            return plan.armed_exit_order_ids;
+                        }
+                    };
+                    match plugin.submit_order(&wire_stop).await {
+                        Ok(placed) => {
+                            state.seen_fills.lock().await.track_order_id(&placed.id);
+                            plan.primary_exit_order_id = Some(placed.id.clone());
+                            plan.armed_exit_order_ids = collect_order_and_leg_ids(&placed);
+                            plan.exit_covered_qty = stop_qty;
+                            plan.last_stop_reprice_at_utc = Some(Utc::now().to_rfc3339());
+                            plan.retry_count = 0;
+                            plan.next_retry_at_utc = None;
+                            plan.last_error = None;
+                            apply_placed_exit_status(&mut plan, &placed, stop_qty);
+                            upsert_plan_logged(state, plan.clone(), "software_stop_submitted")
+                                .await;
+                            state.emit_alert(
+                                TradeAlertKind::OrderSubmitted,
+                                &plan.plugin_id,
+                                Some(plan.symbol.clone()),
+                                Some(placed.client_order_id.clone()),
+                                Some(placed.id.clone()),
+                                None,
+                                format!(
+                                    "[software_oco_stop] triggered protective stop exit for {} qty={}",
+                                    plan.symbol, stop_qty
+                                ),
+                            );
+                            return plan.armed_exit_order_ids;
+                        }
+                        Err(e) => {
+                            mark_plan_retry_pending(
+                                state,
+                                &mut plan,
+                                format!("software stop submit failed: {e}"),
+                            );
+                            upsert_plan_logged(state, plan.clone(), "software_stop_submit_err")
+                                .await;
+                            return plan.armed_exit_order_ids;
+                        }
                     }
                 }
             }
@@ -1714,12 +2191,14 @@ pub async fn arm_or_upsize_exit_for_plan(
 
         // Partial-fill upsize OR manual-partial-close downsize:
         // - If `target_exit_qty > remaining_covered`, upsize resting exit to cover newly filled qty.
-        // - If `remaining_covered > live_qty`, downsize resting exit to `target_exit_qty` (<= live_qty)
-        //   so an external/manual partial close can NEVER cause the resting exit to oversell / go short!
+        // - If `remaining_covered > available_live_qty`, downsize resting exit to `target_exit_qty`
+        //   (<= available_live_qty) so an external/manual partial close or sibling exit can NEVER
+        //   cause the resting exit to oversell / flip the position!
         let awaiting_canceled_tp_terminal =
             plan.software_stop_triggered && active.client_order_id.starts_with("exit_tp_");
         let needs_upsize = target_exit_qty > remaining_covered;
-        let needs_downsize = remaining_covered > live_qty && target_exit_qty < remaining_covered;
+        let needs_downsize =
+            remaining_covered > available_live_qty && target_exit_qty < remaining_covered;
         if !awaiting_canceled_tp_terminal && (needs_upsize || needs_downsize) {
             if is_in_flight_pending_status(&active.raw_status)
                 || plan.pending_stop_replace_cid.is_some()
@@ -1732,18 +2211,20 @@ pub async fn arm_or_upsize_exit_for_plan(
             } else {
                 "upsized"
             };
-            if plugin_meta.capabilities.supports_order_replace {
+            if plugin_meta.capabilities.supports_order_replace && target_exit_qty.is_positive() {
                 let replace_rev = plan.exit_revision.saturating_add(1);
                 let replace_cid = deterministic_gateway_exit_client_order_id(
                     plan.idempotency_key(),
                     exit_cid_kind(&plan),
                     replace_rev,
                 );
+                // Brokers expect total order quantity (remaining target + already-filled quantity).
+                let replace_total_qty = target_exit_qty.saturating_add(active.filled_qty);
                 plan.pending_resize_replace_cid = Some(replace_cid.clone());
-                let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                upsert_plan_logged(state, plan.clone(), "resize_pending_cid").await;
                 let replace_req = ReplaceOrderRequest {
                     plugin_id: Some(plan.plugin_id.clone()),
-                    qty: Some(target_exit_qty),
+                    qty: Some(replace_total_qty),
                     client_order_id: Some(replace_cid.clone()),
                     ..Default::default()
                 };
@@ -1754,7 +2235,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                             &mut plan,
                             &replaced,
                             replace_rev,
-                            target_exit_qty,
+                            replace_total_qty,
                             false,
                         )
                         .await;
@@ -1762,7 +2243,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                             plan_id = %plan.plan_id,
                             symbol = %plan.symbol,
                             exit_order_id = %replaced.id,
-                            new_qty = %target_exit_qty,
+                            new_qty = %replace_total_qty,
                             action = resize_verb,
                             "resized resting exit order to match live position qty"
                         );
@@ -1777,7 +2258,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                             PendingReplaceMeta {
                                 replace_cid: &replace_cid,
                                 replace_rev,
-                                fallback_qty: target_exit_qty,
+                                fallback_qty: replace_total_qty,
                                 is_software_stop: false,
                             },
                         )
@@ -1787,7 +2268,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                                 info!(
                                     plan_id = %plan.plan_id,
                                     symbol = %plan.symbol,
-                                    new_qty = %target_exit_qty,
+                                    new_qty = %replace_total_qty,
                                     action = resize_verb,
                                     "adopted already-accepted exit resize replacement via client_order_id"
                                 );
@@ -1801,7 +2282,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                                         "replace_order resize failed with pending recovery: {e}"
                                     ),
                                 );
-                                let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                                upsert_plan_logged(state, plan.clone(), "resize_ambiguous").await;
                                 return plan.armed_exit_order_ids;
                             }
                             FailedReplaceOutcome::OriginalOpenRetryable => e,
@@ -1815,7 +2296,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                             &mut plan,
                             format!("replace_order resize unavailable: {msg}"),
                         );
-                        let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                        upsert_plan_logged(state, plan.clone(), "resize_unavailable").await;
                         return plan.armed_exit_order_ids;
                     }
                     e => {
@@ -1831,22 +2312,43 @@ pub async fn arm_or_upsize_exit_for_plan(
                                 &mut plan,
                                 format!("cancel before resize failed: {cancel_err}"),
                             );
-                            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                            upsert_plan_logged(state, plan.clone(), "resize_cancel_err").await;
                             return plan.armed_exit_order_ids;
                         }
-                        if let Err(wait_err) =
-                            wait_for_order_terminal(plugin.as_ref(), &active.id, &plan.symbol).await
+                        match wait_for_order_terminal(plugin.as_ref(), &active.id, &plan.symbol)
+                            .await
                         {
-                            mark_plan_retry_pending(
-                                state,
-                                &mut plan,
-                                format!(
-                                    "cancel before resize did not confirm terminal: {wait_err}"
-                                ),
-                            );
-                            let _ = state.exit_plans.lock().await.upsert(plan.clone());
-                            return plan.armed_exit_order_ids;
+                            Ok(Some(found))
+                                if found.status == OrderStatus::Filled
+                                    || found.filled_qty.is_positive() =>
+                            {
+                                return abort_rearm_on_cancel_fill(
+                                    state,
+                                    plan,
+                                    &found,
+                                    "resize_fallback_cancel_filled",
+                                )
+                                .await;
+                            }
+                            Err(wait_err) => {
+                                mark_plan_retry_pending(
+                                    state,
+                                    &mut plan,
+                                    format!(
+                                        "cancel before resize did not confirm terminal: {wait_err}"
+                                    ),
+                                );
+                                upsert_plan_logged(state, plan.clone(), "resize_wait_err").await;
+                                return plan.armed_exit_order_ids;
+                            }
+                            Ok(_) => {}
                         }
+                        plan.exit_revision = plan.exit_revision.saturating_add(1);
+                        plan.primary_exit_order_id = None;
+                        plan.armed_exit_order_ids.clear();
+                        plan.exit_covered_qty = FixedDecimal::ZERO;
+                        upsert_plan_logged(state, plan.clone(), "resize_cancel_confirmed").await;
+
                         let fresh_positions = match plugin.list_positions().await {
                             Ok(p) => p,
                             Err(pos_err) => {
@@ -1855,50 +2357,97 @@ pub async fn arm_or_upsize_exit_for_plan(
                                     &mut plan,
                                     format!("list_positions after resize cancel failed: {pos_err}"),
                                 );
-                                let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                                upsert_plan_logged(state, plan.clone(), "resize_pos_err").await;
                                 return plan.armed_exit_order_ids;
                             }
                         };
-                        let fresh_live_qty = live_long_qty(&fresh_positions, &plan.symbol);
+                        let fresh_live_qty =
+                            live_abs_qty_for_side(&fresh_positions, &plan.symbol, plan.entry_side);
                         if !fresh_live_qty.is_positive() {
-                            if entry_still_open {
-                                return reset_plan_awaiting_fill(state, plan).await;
-                            }
-                            plan.primary_exit_order_id = None;
-                            plan.armed_exit_order_ids.clear();
-                            plan.exit_covered_qty = FixedDecimal::ZERO;
-                            plan.status = GatewayExitPlanStatus::Completed;
-                            let _ = state.exit_plans.lock().await.upsert(plan);
-                            return Vec::new();
+                            return complete_or_defer_zero_position(
+                                state,
+                                plan,
+                                entry_still_open,
+                                false,
+                                "resize_fallback_zero_live",
+                            )
+                            .await;
                         }
+                        let fresh_open_orders = match plugin
+                            .list_orders(&OrderFilter {
+                                status: Some("open".to_string()),
+                                limit: Some(250),
+                                symbols: vec![plan.symbol.clone()],
+                            })
+                            .await
+                        {
+                            Ok(mut o) => {
+                                o.retain(|ord| {
+                                    ord.id != active.id
+                                        && ord.parent_order_id.as_deref()
+                                            != Some(active.id.as_str())
+                                });
+                                o
+                            }
+                            Err(ord_err) => {
+                                mark_plan_retry_pending(
+                                    state,
+                                    &mut plan,
+                                    format!("list_orders after resize cancel failed: {ord_err}"),
+                                );
+                                upsert_plan_logged(state, plan.clone(), "resize_fresh_orders_err")
+                                    .await;
+                                return plan.armed_exit_order_ids;
+                            }
+                        };
+                        positions = fresh_positions;
+                        live_qty = fresh_live_qty;
+                        all_orders = fresh_open_orders;
                         target_exit_qty = target_exit_qty.min_val(fresh_live_qty);
-                        plan.exit_revision = plan.exit_revision.saturating_add(1);
-                        plan.primary_exit_order_id = None;
-                        plan.exit_covered_qty = FixedDecimal::ZERO;
                     }
                 }
             } else {
-                // Broker does not support native replace_order -> verified cancel + re-submit.
+                // Broker does not support native replace_order (or downsize target reached 0 due to
+                // other open closing orders) -> verified cancel + optional re-submit in Step 8.
                 if let Err(cancel_err) = plugin.cancel_order(&active.id).await {
                     mark_plan_retry_pending(
                         state,
                         &mut plan,
                         format!("cancel before resize failed: {cancel_err}"),
                     );
-                    let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                    upsert_plan_logged(state, plan.clone(), "nonrep_resize_cancel_err").await;
                     return plan.armed_exit_order_ids;
                 }
-                if let Err(wait_err) =
-                    wait_for_order_terminal(plugin.as_ref(), &active.id, &plan.symbol).await
-                {
-                    mark_plan_retry_pending(
-                        state,
-                        &mut plan,
-                        format!("cancel before resize did not confirm terminal: {wait_err}"),
-                    );
-                    let _ = state.exit_plans.lock().await.upsert(plan.clone());
-                    return plan.armed_exit_order_ids;
+                match wait_for_order_terminal(plugin.as_ref(), &active.id, &plan.symbol).await {
+                    Ok(Some(found))
+                        if found.status == OrderStatus::Filled
+                            || found.filled_qty.is_positive() =>
+                    {
+                        return abort_rearm_on_cancel_fill(
+                            state,
+                            plan,
+                            &found,
+                            "nonrep_resize_cancel_filled",
+                        )
+                        .await;
+                    }
+                    Err(wait_err) => {
+                        mark_plan_retry_pending(
+                            state,
+                            &mut plan,
+                            format!("cancel before resize did not confirm terminal: {wait_err}"),
+                        );
+                        upsert_plan_logged(state, plan.clone(), "nonrep_resize_wait_err").await;
+                        return plan.armed_exit_order_ids;
+                    }
+                    Ok(_) => {}
                 }
+                plan.exit_revision = plan.exit_revision.saturating_add(1);
+                plan.primary_exit_order_id = None;
+                plan.armed_exit_order_ids.clear();
+                plan.exit_covered_qty = FixedDecimal::ZERO;
+                upsert_plan_logged(state, plan.clone(), "nonrep_resize_cancel_confirmed").await;
+
                 let fresh_positions = match plugin.list_positions().await {
                     Ok(p) => p,
                     Err(pos_err) => {
@@ -1907,31 +2456,58 @@ pub async fn arm_or_upsize_exit_for_plan(
                             &mut plan,
                             format!("list_positions after resize cancel failed: {pos_err}"),
                         );
-                        let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                        upsert_plan_logged(state, plan.clone(), "nonrep_resize_pos_err").await;
                         return plan.armed_exit_order_ids;
                     }
                 };
-                let fresh_live_qty = live_long_qty(&fresh_positions, &plan.symbol);
+                let fresh_live_qty =
+                    live_abs_qty_for_side(&fresh_positions, &plan.symbol, plan.entry_side);
                 if !fresh_live_qty.is_positive() {
-                    if entry_still_open {
-                        return reset_plan_awaiting_fill(state, plan).await;
-                    }
-                    plan.primary_exit_order_id = None;
-                    plan.armed_exit_order_ids.clear();
-                    plan.exit_covered_qty = FixedDecimal::ZERO;
-                    plan.status = GatewayExitPlanStatus::Completed;
-                    let _ = state.exit_plans.lock().await.upsert(plan);
-                    return Vec::new();
+                    return complete_or_defer_zero_position(
+                        state,
+                        plan,
+                        entry_still_open,
+                        false,
+                        "nonrep_resize_zero_live",
+                    )
+                    .await;
                 }
+                let fresh_open_orders = match plugin
+                    .list_orders(&OrderFilter {
+                        status: Some("open".to_string()),
+                        limit: Some(250),
+                        symbols: vec![plan.symbol.clone()],
+                    })
+                    .await
+                {
+                    Ok(mut o) => {
+                        o.retain(|ord| {
+                            ord.id != active.id
+                                && ord.parent_order_id.as_deref() != Some(active.id.as_str())
+                        });
+                        o
+                    }
+                    Err(ord_err) => {
+                        mark_plan_retry_pending(
+                            state,
+                            &mut plan,
+                            format!("list_orders after resize cancel failed: {ord_err}"),
+                        );
+                        upsert_plan_logged(state, plan.clone(), "nonrep_resize_fresh_orders_err")
+                            .await;
+                        return plan.armed_exit_order_ids;
+                    }
+                };
+                positions = fresh_positions;
+                live_qty = fresh_live_qty;
+                all_orders = fresh_open_orders;
                 target_exit_qty = target_exit_qty.min_val(fresh_live_qty);
-                plan.exit_revision = plan.exit_revision.saturating_add(1);
-                plan.primary_exit_order_id = None;
-                plan.exit_covered_qty = FixedDecimal::ZERO;
             }
         } else {
             // Already cleanly covered by active resting exit!
             // If a protective Limit stop (`exit_sl_*` with auto-limit, no explicit user stop_loss_limit_price)
-            // rests above the live mark, >= 30s cooldown elapsed, and session matches, step limit downward.
+            // lags behind the live mark (`mark < resting_limit` for long, `mark > resting_limit` for short),
+            // >= 30s cooldown elapsed, and session matches, step limit toward the live mark.
             let in_flight_pending = is_in_flight_pending_status(&active.raw_status)
                 || plan.pending_stop_replace_cid.is_some()
                 || plan.pending_resize_replace_cid.is_some();
@@ -1949,7 +2525,11 @@ pub async fn arm_or_upsize_exit_for_plan(
                         .map(|p| p.current_price)
                         .filter(|p| p.is_positive()),
                 ) {
-                    if mark < resting_limit {
+                    let should_reprice = match plan.entry_side {
+                        OrderSide::Buy => mark < resting_limit,
+                        OrderSide::Sell => mark > resting_limit,
+                    };
+                    if should_reprice {
                         let session_ready = matches!(
                             evaluate_software_stop_session(
                                 state,
@@ -1973,7 +2553,8 @@ pub async fn arm_or_upsize_exit_for_plan(
                                 replace_rev,
                             );
                             plan.pending_stop_replace_cid = Some(replace_cid.clone());
-                            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                            upsert_plan_logged(state, plan.clone(), "stop_reprice_pending_cid")
+                                .await;
                             let replace_req = ReplaceOrderRequest {
                                 plugin_id: Some(plan.plugin_id.clone()),
                                 limit_price: Some(mark),
@@ -1998,7 +2579,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                                         exit_order_id = %replaced.id,
                                         old_limit = %resting_limit,
                                         new_limit = %mark,
-                                        "repriced resting software stop limit downward to live mark"
+                                        "repriced resting software stop limit toward live mark"
                                     );
                                     return ids;
                                 }
@@ -2021,7 +2602,8 @@ pub async fn arm_or_upsize_exit_for_plan(
                                     {
                                         return ids;
                                     }
-                                    let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                                    upsert_plan_logged(state, plan.clone(), "stop_reprice_err")
+                                        .await;
                                     warn!(
                                         plan_id = %plan.plan_id,
                                         symbol = %plan.symbol,
@@ -2040,18 +2622,18 @@ pub async fn arm_or_upsize_exit_for_plan(
             plan.exit_covered_qty = remaining_covered;
             if awaiting_canceled_tp_terminal {
                 // Preserve RetryPending backoff/error while an already-canceled TP finishes going terminal.
-                let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                upsert_plan_logged(state, plan.clone(), "awaiting_canceled_tp").await;
                 return plan.armed_exit_order_ids;
             }
             plan.retry_count = 0;
             plan.next_retry_at_utc = None;
             plan.last_error = None;
-            plan.status = if plan.entry_qty.is_positive() && plan.filled_qty < plan.entry_qty {
+            plan.status = if entry_is_incomplete(&plan) {
                 GatewayExitPlanStatus::PartiallyArmed
             } else {
                 GatewayExitPlanStatus::Armed
             };
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            upsert_plan_logged(state, plan.clone(), "active_exit_confirmed").await;
             return plan.armed_exit_order_ids;
         }
     } else if let Some(prev_id) = plan.primary_exit_order_id.clone() {
@@ -2059,7 +2641,7 @@ pub async fn arm_or_upsize_exit_for_plan(
         // - If it EXPIRED (e.g. option DAY limit expired at 16:00 ET / done_for_day) or was
         //   broker-rejected, bump revision and re-arm at next regular open!
         // - If it was EXPLICITLY CANCELED (e.g. AI cancel-before-close), do NOT fight the caller;
-        //   mark the plan Canceled cleanly.
+        //   mark the plan Canceled cleanly (unless `raw_status == "replaced"`).
         let prev_order = find_order_recursive(&all_orders, &prev_id);
         match prev_order.map(|o| o.status) {
             Some(OrderStatus::Canceled) => {
@@ -2070,7 +2652,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                     prev_order,
                     entry_still_open,
                     live_qty,
-                    target_exit_qty,
+                    &mut target_exit_qty,
                 )
                 .await
                 {
@@ -2078,13 +2660,50 @@ pub async fn arm_or_upsize_exit_for_plan(
                 }
             }
             Some(OrderStatus::Expired | OrderStatus::Rejected) | None => {
+                if let Some(prev) = prev_order {
+                    if prev.filled_qty.is_positive() {
+                        record_exit_fill(&mut plan, &prev.id, prev.filled_qty);
+                        let rem = remaining_unexited_plan_qty(&plan, live_qty);
+                        if !rem.is_positive() {
+                            return complete_or_defer_zero_position(
+                                state,
+                                plan,
+                                entry_still_open,
+                                true,
+                                "prev_expired_partial_done",
+                            )
+                            .await;
+                        }
+                        target_exit_qty = target_exit_qty.min_val(rem);
+                    }
+                }
                 plan.exit_revision = plan.exit_revision.saturating_add(1);
                 plan.primary_exit_order_id = None;
                 plan.armed_exit_order_ids.clear();
                 plan.exit_covered_qty = FixedDecimal::ZERO;
             }
             Some(OrderStatus::Filled) => {
-                // Prior exit filled, yet `live_qty > 0` (partial fill or add-on) -> re-arm remainder.
+                // Subtract the prior exit's filled qty before deciding whether uncovered plan qty remains!
+                if let Some(prev) = prev_order {
+                    let filled = if prev.filled_qty.is_positive() {
+                        prev.filled_qty
+                    } else {
+                        prev.qty.unwrap_or(FixedDecimal::ZERO)
+                    };
+                    record_exit_fill(&mut plan, &prev.id, filled);
+                }
+                let rem = remaining_unexited_plan_qty(&plan, live_qty);
+                if !rem.is_positive() {
+                    return complete_or_defer_zero_position(
+                        state,
+                        plan,
+                        entry_still_open,
+                        true,
+                        "prev_exit_filled_done",
+                    )
+                    .await;
+                }
+                target_exit_qty = floor_option_qty(&plan.asset_class, rem.min_val(available_live_qty));
                 plan.exit_revision = plan.exit_revision.saturating_add(1);
                 plan.primary_exit_order_id = None;
                 plan.armed_exit_order_ids.clear();
@@ -2105,47 +2724,128 @@ pub async fn arm_or_upsize_exit_for_plan(
                     plan_id = %plan.plan_id,
                     symbol = %plan.symbol,
                     session_phase = %clock.session_phase,
-                    "deferring option SELL_TO_CLOSE arm/re-arm until regular options market open"
+                    "deferring option exit arm/re-arm until regular options market open"
                 );
-                plan.status = GatewayExitPlanStatus::Armed;
+                plan.status = if entry_is_incomplete(&plan) {
+                    GatewayExitPlanStatus::PartiallyArmed
+                } else {
+                    GatewayExitPlanStatus::Armed
+                };
                 plan.armed_exit_order_ids.clear();
                 plan.exit_covered_qty = FixedDecimal::ZERO;
-                let _ = state.exit_plans.lock().await.upsert(plan);
+                upsert_plan_logged(state, plan, "option_market_closed_defer").await;
                 return Vec::new();
             }
             Err(e) => {
                 mark_plan_retry_pending(state, &mut plan, format!("get_clock failed: {e}"));
-                let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                upsert_plan_logged(state, plan.clone(), "option_clock_err").await;
                 return plan.armed_exit_order_ids;
             }
         }
     }
 
-    // 8. Recompute deterministic client_order_id and double-check broker before submitting!
+    // 8. Recompute deterministic client_order_id and double-check broker (fail-closed) before submitting!
     let submit_cid = deterministic_gateway_exit_client_order_id(
         plan.idempotency_key(),
         exit_cid_kind(&plan),
         plan.exit_revision,
     );
-    if let Ok(Some(existing)) = plugin.get_order_by_client_id(&submit_cid).await {
-        if !existing.status.is_terminal() {
-            plan.primary_exit_order_id = Some(existing.id.clone());
-            plan.armed_exit_order_ids = collect_order_and_leg_ids(&existing);
-            plan.exit_covered_qty = existing.qty.unwrap_or(target_exit_qty);
-            plan.retry_count = 0;
-            plan.next_retry_at_utc = None;
-            plan.last_error = None;
-            plan.status = if plan.entry_qty.is_positive() && plan.filled_qty < plan.entry_qty {
-                GatewayExitPlanStatus::PartiallyArmed
-            } else {
-                GatewayExitPlanStatus::Armed
-            };
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+    match plugin.get_order_by_client_id(&submit_cid).await {
+        Ok(Some(existing)) => {
+            if !existing.status.is_terminal() {
+                plan.primary_exit_order_id = Some(existing.id.clone());
+                plan.armed_exit_order_ids = collect_order_and_leg_ids(&existing);
+                plan.exit_covered_qty = existing.qty.unwrap_or(target_exit_qty);
+                plan.retry_count = 0;
+                plan.next_retry_at_utc = None;
+                plan.last_error = None;
+                plan.status = if entry_is_incomplete(&plan) {
+                    GatewayExitPlanStatus::PartiallyArmed
+                } else {
+                    GatewayExitPlanStatus::Armed
+                };
+                upsert_plan_logged(state, plan.clone(), "pre_submit_adopt_existing").await;
+                return plan.armed_exit_order_ids;
+            }
+            if existing.status == OrderStatus::Filled || existing.filled_qty.is_positive() {
+                let filled = if existing.filled_qty.is_positive() {
+                    existing.filled_qty
+                } else {
+                    existing.qty.unwrap_or(FixedDecimal::ZERO)
+                };
+                record_exit_fill(&mut plan, &existing.id, filled);
+                if !remaining_unexited_plan_qty(&plan, live_qty).is_positive() {
+                    return complete_or_defer_zero_position(
+                        state,
+                        plan,
+                        entry_still_open,
+                        true,
+                        "pre_submit_existing_filled_done",
+                    )
+                    .await;
+                }
+            }
+            plan.exit_revision = plan.exit_revision.saturating_add(1);
+            plan.primary_exit_order_id = None;
+            plan.armed_exit_order_ids.clear();
+            plan.exit_covered_qty = FixedDecimal::ZERO;
+            mark_plan_retry_pending(
+                state,
+                &mut plan,
+                format!(
+                    "pre-submit lookup found terminal {:?} order {} under {submit_cid}; deferring retry on next revision",
+                    existing.status, existing.id
+                ),
+            );
+            upsert_plan_logged(state, plan.clone(), "pre_submit_existing_terminal").await;
+            return plan.armed_exit_order_ids;
+        }
+        Ok(None) | Err(GatewayError::NotFound(_)) => {}
+        Err(e) => {
+            mark_plan_retry_pending(
+                state,
+                &mut plan,
+                format!("get_order_by_client_id({submit_cid}) failed before submit: {e}"),
+            );
+            upsert_plan_logged(state, plan.clone(), "pre_submit_cid_probe_err").await;
             return plan.armed_exit_order_ids;
         }
     }
 
-    let live_mark_price = live_long_position(&positions, &plan.symbol)
+    // Re-check cross-owner open closing coverage right before submitting (excluding `submit_cid`
+    // and any order just canceled in Step 6).
+    let pre_submit_unrelated =
+        unrelated_open_closing_qty_for_plan(&plan, &all_orders, None, Some(&submit_cid));
+    let pre_submit_available = floor_option_qty(
+        &plan.asset_class,
+        live_qty
+            .checked_sub(pre_submit_unrelated)
+            .unwrap_or(FixedDecimal::ZERO),
+    );
+    target_exit_qty = floor_option_qty(
+        &plan.asset_class,
+        target_exit_qty
+            .min_val(pre_submit_available)
+            .min_val(remaining_unexited_plan_qty(&plan, live_qty)),
+    );
+    if !target_exit_qty.is_positive() {
+        plan.exit_covered_qty = FixedDecimal::ZERO;
+        plan.retry_count = 0;
+        plan.next_retry_at_utc = None;
+        plan.last_error = Some(
+            "position already covered by existing open closing order(s); skipping duplicate exit"
+                .to_string(),
+        );
+        plan.status = if entry_is_incomplete(&plan) {
+            GatewayExitPlanStatus::PartiallyArmed
+        } else {
+            GatewayExitPlanStatus::Armed
+        };
+        upsert_plan_logged(state, plan.clone(), "step8_covered_by_unrelated").await;
+        return plan.armed_exit_order_ids;
+    }
+
+    let live_mark_price = live_position_for_side(&positions, &plan.symbol, plan.entry_side)
         .map(|p| p.current_price)
         .filter(|p| p.is_positive());
     let exit_req = if plan.software_stop_triggered {
@@ -2170,19 +2870,19 @@ pub async fn arm_or_upsize_exit_for_plan(
                     reason = %reason,
                     "deferring protective software stop until tradable session"
                 );
-                plan.status = if plan.entry_qty.is_positive() && plan.filled_qty < plan.entry_qty {
+                plan.status = if entry_is_incomplete(&plan) {
                     GatewayExitPlanStatus::PartiallyArmed
                 } else {
                     GatewayExitPlanStatus::Armed
                 };
                 plan.armed_exit_order_ids.clear();
                 plan.exit_covered_qty = FixedDecimal::ZERO;
-                let _ = state.exit_plans.lock().await.upsert(plan);
+                upsert_plan_logged(state, plan, "step8_software_stop_closed").await;
                 return Vec::new();
             }
             SoftwareStopSessionCheck::ClockUnavailableRetry { reason } => {
                 mark_plan_retry_pending(state, &mut plan, reason);
-                let _ = state.exit_plans.lock().await.upsert(plan.clone());
+                upsert_plan_logged(state, plan.clone(), "step8_software_stop_clock_err").await;
                 return plan.armed_exit_order_ids;
             }
         };
@@ -2200,7 +2900,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                 "software stop limit order requires stop_loss_limit_price or positive live mark"
                     .to_string(),
             );
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            upsert_plan_logged(state, plan.clone(), "step8_software_stop_no_limit").await;
             return plan.armed_exit_order_ids;
         };
         req
@@ -2213,7 +2913,7 @@ pub async fn arm_or_upsize_exit_for_plan(
             live_mark_price,
         ) else {
             plan.status = GatewayExitPlanStatus::Completed;
-            let _ = state.exit_plans.lock().await.upsert(plan);
+            upsert_plan_logged(state, plan, "step8_no_exit_legs").await;
             return Vec::new();
         };
         req
@@ -2227,7 +2927,7 @@ pub async fn arm_or_upsize_exit_for_plan(
                 &mut plan,
                 format!("customize_wire_order for exit failed: {e}"),
             );
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            upsert_plan_logged(state, plan.clone(), "step8_customize_err").await;
             return plan.armed_exit_order_ids;
         }
     };
@@ -2246,14 +2946,8 @@ pub async fn arm_or_upsize_exit_for_plan(
             plan.next_retry_at_utc = None;
             plan.last_error = None;
             plan.alerted_retry_failure = false;
-            plan.status = if placed.status == OrderStatus::Filled {
-                GatewayExitPlanStatus::Completed
-            } else if plan.entry_qty.is_positive() && plan.filled_qty < plan.entry_qty {
-                GatewayExitPlanStatus::PartiallyArmed
-            } else {
-                GatewayExitPlanStatus::Armed
-            };
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            apply_placed_exit_status(&mut plan, &placed, target_exit_qty);
+            upsert_plan_logged(state, plan.clone(), "step8_submit_ok").await;
 
             state.emit_alert(
                 TradeAlertKind::OrderSubmitted,
@@ -2289,37 +2983,60 @@ pub async fn arm_or_upsize_exit_for_plan(
         Err(err) => {
             // CRITICAL: On ambiguous timeout / 5xx error, probe broker `get_order_by_client_id`
             // immediately so if the broker actually accepted the order we adopt it instead of duplicating!
-            if let Ok(Some(adopted)) = plugin.get_order_by_client_id(&submit_cid).await {
-                state.seen_fills.lock().await.track_order_id(&adopted.id);
-                plan.primary_exit_order_id = Some(adopted.id.clone());
-                plan.armed_exit_order_ids = collect_order_and_leg_ids(&adopted);
-                plan.exit_covered_qty = adopted.qty.unwrap_or(target_exit_qty);
-                if plan.software_stop_triggered {
-                    plan.last_stop_reprice_at_utc = Some(Utc::now().to_rfc3339());
+            // Never adopt terminal Canceled/Rejected/Expired orders as `Armed`.
+            match plugin.get_order_by_client_id(&submit_cid).await {
+                Ok(Some(adopted))
+                    if !matches!(
+                        adopted.status,
+                        OrderStatus::Canceled | OrderStatus::Rejected | OrderStatus::Expired
+                    ) =>
+                {
+                    state.seen_fills.lock().await.track_order_id(&adopted.id);
+                    plan.primary_exit_order_id = Some(adopted.id.clone());
+                    plan.armed_exit_order_ids = collect_order_and_leg_ids(&adopted);
+                    plan.exit_covered_qty = adopted.qty.unwrap_or(target_exit_qty);
+                    if plan.software_stop_triggered {
+                        plan.last_stop_reprice_at_utc = Some(Utc::now().to_rfc3339());
+                    }
+                    plan.retry_count = 0;
+                    plan.next_retry_at_utc = None;
+                    plan.last_error = None;
+                    apply_placed_exit_status(&mut plan, &adopted, target_exit_qty);
+                    upsert_plan_logged(state, plan.clone(), "step8_submit_err_adopted").await;
+                    info!(
+                        plan_id = %plan.plan_id,
+                        symbol = %plan.symbol,
+                        adopted_order_id = %adopted.id,
+                        client_order_id = %submit_cid,
+                        "adopted exit order after ambiguous broker error (zero duplicate exit)"
+                    );
+                    return plan.armed_exit_order_ids;
                 }
-                plan.retry_count = 0;
-                plan.next_retry_at_utc = None;
-                plan.last_error = None;
-                plan.status = if adopted.status == OrderStatus::Filled {
-                    GatewayExitPlanStatus::Completed
-                } else if plan.entry_qty.is_positive() && plan.filled_qty < plan.entry_qty {
-                    GatewayExitPlanStatus::PartiallyArmed
-                } else {
-                    GatewayExitPlanStatus::Armed
-                };
-                let _ = state.exit_plans.lock().await.upsert(plan.clone());
-                info!(
-                    plan_id = %plan.plan_id,
-                    symbol = %plan.symbol,
-                    adopted_order_id = %adopted.id,
-                    client_order_id = %submit_cid,
-                    "adopted exit order after ambiguous broker error (zero duplicate sell)"
-                );
-                return plan.armed_exit_order_ids;
+                Ok(Some(terminal)) => {
+                    if terminal.filled_qty.is_positive() {
+                        record_exit_fill(&mut plan, &terminal.id, terminal.filled_qty);
+                    }
+                    plan.exit_revision = plan.exit_revision.saturating_add(1);
+                    plan.primary_exit_order_id = None;
+                    plan.armed_exit_order_ids.clear();
+                    plan.exit_covered_qty = FixedDecimal::ZERO;
+                    mark_plan_retry_pending(
+                        state,
+                        &mut plan,
+                        format!(
+                            "exit submit failed ({err}); lookup returned terminal {:?} order {} under {submit_cid}",
+                            terminal.status, terminal.id
+                        ),
+                    );
+                    upsert_plan_logged(state, plan.clone(), "step8_submit_err_terminal_lookup")
+                        .await;
+                    return plan.armed_exit_order_ids;
+                }
+                Ok(None) | Err(_) => {}
             }
 
             mark_plan_retry_pending(state, &mut plan, format!("exit submit failed: {err}"));
-            let _ = state.exit_plans.lock().await.upsert(plan.clone());
+            upsert_plan_logged(state, plan.clone(), "step8_submit_err_retry").await;
             warn!(
                 plan_id = %plan.plan_id,
                 symbol = %plan.symbol,
@@ -2339,9 +3056,11 @@ pub async fn arm_exit_on_fill_event(
     plugin: &Arc<dyn BrokerPlugin>,
     event: &mut OrderFillCallbackEvent,
 ) {
-    if !event.side.eq_ignore_ascii_case("buy") {
-        return;
-    }
+    let event_side = match event.side.trim().to_ascii_lowercase().as_str() {
+        "buy" => OrderSide::Buy,
+        "sell" | "sell_short" | "sell_short_exempt" => OrderSide::Sell,
+        _ => return,
+    };
     let plan = {
         let store = state.exit_plans.lock().await;
         store.find_by_entry(&event.plugin_id, &event.order_id, &event.client_order_id)
@@ -2349,6 +3068,9 @@ pub async fn arm_exit_on_fill_event(
     let Some(plan) = plan else {
         return;
     };
+    if plan.entry_side != event_side {
+        return;
+    }
     let filled_hint = FixedDecimal::from_str_rounded(&event.filled_qty)
         .ok()
         .filter(|q| q.is_positive());

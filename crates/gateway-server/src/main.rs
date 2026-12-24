@@ -159,6 +159,82 @@ where
     None
 }
 
+fn parse_strict_env_bool(key: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "Invalid {key} {other:?} (expected one of 1, true, yes, on, 0, false, no, off)"
+        )),
+    }
+}
+
+fn apply_risk_policy_env_overrides<F>(
+    risk_policy: &mut gateway_core::RiskPolicyConfig,
+    lookup: F,
+) -> Result<(), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = lookup("QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT") {
+        match FixedDecimal::from_str_rounded(&raw) {
+            Ok(v) if !v.is_negative() && v <= FixedDecimal::ONE => {
+                risk_policy.max_single_position_pct = v;
+            }
+            _ => {
+                return Err(format!(
+                    "Invalid QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT {raw:?} (expected finite number in [0, 1])"
+                ));
+            }
+        }
+    }
+    if let Some(raw) = lookup("QUANT_GATEWAY_MAX_ORDER_NOTIONAL") {
+        match FixedDecimal::from_str_rounded(&raw) {
+            Ok(v) if v.is_positive() => {
+                risk_policy.max_order_notional = v;
+            }
+            _ => {
+                return Err(format!(
+                    "Invalid QUANT_GATEWAY_MAX_ORDER_NOTIONAL {raw:?} (expected finite number > 0)"
+                ));
+            }
+        }
+    }
+    if let Some(raw) = lookup("QUANT_GATEWAY_TARGET_INVESTED_CAP_USD") {
+        match FixedDecimal::from_str_rounded(&raw) {
+            Ok(v) if !v.is_negative() => risk_policy.target_invested_cap_usd = Some(v),
+            _ => {
+                return Err(
+                    "Invalid QUANT_GATEWAY_TARGET_INVESTED_CAP_USD (expected finite number >= 0)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if risk_policy
+        .target_invested_cap_usd
+        .is_some_and(|v| v.is_negative())
+    {
+        return Err("Invalid risk.target_invested_cap_usd (expected >= 0)".to_string());
+    }
+    if let Some(raw) = lookup("QUANT_GATEWAY_ALLOW_SHORT_EQUITY") {
+        risk_policy.allow_short_equity =
+            parse_strict_env_bool("QUANT_GATEWAY_ALLOW_SHORT_EQUITY", &raw)?;
+    }
+    if let Some(raw) = lookup("QUANT_GATEWAY_ALLOW_OPTIONS") {
+        risk_policy.allow_options = parse_strict_env_bool("QUANT_GATEWAY_ALLOW_OPTIONS", &raw)?;
+    }
+    if let Some(raw) = lookup("QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY") {
+        risk_policy.require_bracket_on_entry =
+            parse_strict_env_bool("QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY", &raw)?;
+    }
+    if let Some(raw) = lookup("QUANT_GATEWAY_WASH_SALE_POLICY") {
+        risk_policy.wash_sale_policy = WashSalePolicy::parse_str(&raw)
+            .map_err(|e| format!("Invalid QUANT_GATEWAY_WASH_SALE_POLICY: {e}"))?;
+    }
+    Ok(())
+}
+
 fn read_live_locks_from_env() -> LiveSafetyLocks {
     LiveSafetyLocks {
         allow_live_execution: non_empty_env("QUANT_ALLOW_LIVE_EXECUTION").as_deref() == Some("1"),
@@ -304,56 +380,9 @@ async fn main() {
                 .and_then(|c| c.risk.clone())
                 .unwrap_or_default();
             risk_policy.environment = env;
-            if let Some(raw) = non_empty_env("QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT") {
-                if let Ok(v) = FixedDecimal::from_str_rounded(&raw) {
-                    if !v.is_negative() && v <= FixedDecimal::ONE {
-                        risk_policy.max_single_position_pct = v;
-                    }
-                }
-            }
-            if let Some(raw) = non_empty_env("QUANT_GATEWAY_MAX_ORDER_NOTIONAL") {
-                if let Ok(v) = FixedDecimal::from_str_rounded(&raw) {
-                    if v.is_positive() {
-                        risk_policy.max_order_notional = v;
-                    }
-                }
-            }
-            if let Some(raw) = non_empty_env("QUANT_GATEWAY_TARGET_INVESTED_CAP_USD") {
-                match FixedDecimal::from_str_rounded(&raw) {
-                    Ok(v) if !v.is_negative() => risk_policy.target_invested_cap_usd = Some(v),
-                    _ => {
-                        eprintln!("Invalid QUANT_GATEWAY_TARGET_INVESTED_CAP_USD (expected finite number >= 0)");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            if risk_policy
-                .target_invested_cap_usd
-                .is_some_and(|v| v.is_negative())
-            {
-                eprintln!("Invalid risk.target_invested_cap_usd (expected >= 0)");
+            if let Err(e) = apply_risk_policy_env_overrides(&mut risk_policy, non_empty_env) {
+                eprintln!("{e}");
                 std::process::exit(2);
-            }
-            if let Some(raw) = non_empty_env("QUANT_GATEWAY_ALLOW_SHORT_EQUITY") {
-                risk_policy.allow_short_equity =
-                    matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-            }
-            if let Some(raw) = non_empty_env("QUANT_GATEWAY_ALLOW_OPTIONS") {
-                risk_policy.allow_options =
-                    matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-            }
-            if let Some(raw) = non_empty_env("QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY") {
-                risk_policy.require_bracket_on_entry =
-                    matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-            }
-            if let Some(raw) = non_empty_env("QUANT_GATEWAY_WASH_SALE_POLICY") {
-                match WashSalePolicy::parse_str(&raw) {
-                    Ok(ws) => risk_policy.wash_sale_policy = ws,
-                    Err(e) => {
-                        eprintln!("Invalid QUANT_GATEWAY_WASH_SALE_POLICY: {e}");
-                        std::process::exit(2);
-                    }
-                }
             }
 
             let effective_default = cfg_file
@@ -702,5 +731,63 @@ mod tests {
             "503 must fail healthcheck"
         );
         handle.abort();
+    }
+
+    #[test]
+    fn risk_policy_env_overrides_fail_closed_on_invalid_values() {
+        let apply = |pairs: &[(&str, &str)]| {
+            let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+            let mut cfg = gateway_core::RiskPolicyConfig::default();
+            apply_risk_policy_env_overrides(&mut cfg, |k| map.get(k).map(|v| (*v).to_string()))
+                .map(|()| cfg)
+        };
+
+        // Valid values across all accepted boolean spellings and numeric bounds.
+        let ok = apply(&[
+            ("QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT", "0.25"),
+            ("QUANT_GATEWAY_MAX_ORDER_NOTIONAL", "15000"),
+            ("QUANT_GATEWAY_ALLOW_SHORT_EQUITY", "YES"),
+            ("QUANT_GATEWAY_ALLOW_OPTIONS", "1"),
+            ("QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY", "off"),
+        ])
+        .unwrap();
+        assert_eq!(ok.max_single_position_pct, FixedDecimal::from_str_exact("0.25").unwrap());
+        assert_eq!(ok.max_order_notional, FixedDecimal::from_i64(15_000).unwrap());
+        assert!(ok.allow_short_equity);
+        assert!(ok.allow_options);
+        assert!(!ok.require_bracket_on_entry);
+
+        let ok_zero_pct = apply(&[
+            ("QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT", "0"),
+            ("QUANT_GATEWAY_ALLOW_SHORT_EQUITY", "no"),
+            ("QUANT_GATEWAY_ALLOW_OPTIONS", "false"),
+            ("QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY", "on"),
+        ])
+        .unwrap();
+        assert_eq!(ok_zero_pct.max_single_position_pct, FixedDecimal::ZERO);
+        assert!(!ok_zero_pct.allow_short_equity);
+        assert!(!ok_zero_pct.allow_options);
+        assert!(ok_zero_pct.require_bracket_on_entry);
+
+        // Invalid numeric bounds and malformed strings MUST fail closed.
+        for (k, bad) in [
+            ("QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT", "1.01"),
+            ("QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT", "-0.05"),
+            ("QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT", "not-a-num"),
+            ("QUANT_GATEWAY_MAX_SINGLE_POSITION_PCT", "NaN"),
+            ("QUANT_GATEWAY_MAX_ORDER_NOTIONAL", "0"),
+            ("QUANT_GATEWAY_MAX_ORDER_NOTIONAL", "-500"),
+            ("QUANT_GATEWAY_MAX_ORDER_NOTIONAL", "abc"),
+            ("QUANT_GATEWAY_ALLOW_SHORT_EQUITY", "tru"),
+            ("QUANT_GATEWAY_ALLOW_SHORT_EQUITY", "2"),
+            ("QUANT_GATEWAY_ALLOW_OPTIONS", "ye"),
+            ("QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY", "fals"),
+            ("QUANT_GATEWAY_REQUIRE_BRACKET_ON_ENTRY", "maybe"),
+        ] {
+            assert!(
+                apply(&[(k, bad)]).is_err(),
+                "expected {k}={bad:?} to fail closed"
+            );
+        }
     }
 }

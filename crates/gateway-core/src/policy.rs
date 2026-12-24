@@ -937,7 +937,7 @@ fn find_excluded_oco_group(
 
 /// Total non-terminal open closing quantity on `open_orders` matching `(asset_class, symbol, side)`,
 /// excluding `exclude_order_id` and deduplicating OCO/bracket siblings sharing a `parent_order_id`.
-fn sibling_deduped_open_closing_qty(
+pub fn sibling_deduped_open_closing_qty(
     open_orders: &[Order],
     exclude_order_id: Option<&str>,
     asset_class: &AssetClass,
@@ -1523,7 +1523,9 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
         record("WASH_TRADE_OPPOSITE_ORDER_CONFLICT", false, conflict_reason);
     }
 
-    // 5c. Configurable IRS 30-day wash-sale realized-loss protection (`block` default | `warn` | `off`).
+    // 5c. Configurable IRS 30-day wash-sale realized-loss advisory guideline (`warn` default |
+    //     `info` | `off`; legacy `block` is preserved for wire compatibility and evaluated as
+    //     advisory `warn` rather than rejecting orders).
     //     Applies ONLY to opening BUY / BUY_TO_OPEN orders; closing risk-reducing exits are ALWAYS allowed!
     if order.side == OrderSide::Buy
         && !risk_reducing
@@ -2102,30 +2104,59 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
                         false,
                         "OCO orders require positive take_profit and stop_loss prices".to_string(),
                     );
-                } else if tp.limit_price == sl.stop_price {
-                    record(
-                        "oco_leg_geometry",
-                        false,
-                        "OCO take_profit and stop_loss prices must differ".to_string(),
-                    );
-                } else if order.side == OrderSide::Sell && tp.limit_price <= sl.stop_price {
-                    record(
-                        "oco_leg_geometry",
-                        false,
-                        format!(
-                            "sell OCO exit requires take_profit ({}) > stop_loss ({})",
-                            tp.limit_price, sl.stop_price
-                        ),
-                    );
-                } else if order.side == OrderSide::Buy && tp.limit_price >= sl.stop_price {
-                    record(
-                        "oco_leg_geometry",
-                        false,
-                        format!(
-                            "buy-to-cover OCO exit requires take_profit ({}) < stop_loss ({})",
-                            tp.limit_price, sl.stop_price
-                        ),
-                    );
+                } else {
+                    if let Some(sl_lim) = sl.limit_price {
+                        if !sl_lim.is_positive() {
+                            record(
+                                "oco_stop_limit_positive",
+                                false,
+                                "OCO stop_loss.limit_price must be positive".to_string(),
+                            );
+                        } else if order.side == OrderSide::Sell && sl_lim > sl.stop_price {
+                            record(
+                                "oco_stop_limit_order",
+                                false,
+                                format!(
+                                    "sell OCO stop_loss.limit_price ({sl_lim}) must be <= stop_price ({})",
+                                    sl.stop_price
+                                ),
+                            );
+                        } else if order.side == OrderSide::Buy && sl_lim < sl.stop_price {
+                            record(
+                                "oco_stop_limit_order",
+                                false,
+                                format!(
+                                    "buy-to-cover OCO stop_loss.limit_price ({sl_lim}) must be >= stop_price ({})",
+                                    sl.stop_price
+                                ),
+                            );
+                        }
+                    }
+                    if tp.limit_price == sl.stop_price {
+                        record(
+                            "oco_leg_geometry",
+                            false,
+                            "OCO take_profit and stop_loss prices must differ".to_string(),
+                        );
+                    } else if order.side == OrderSide::Sell && tp.limit_price <= sl.stop_price {
+                        record(
+                            "oco_leg_geometry",
+                            false,
+                            format!(
+                                "sell OCO exit requires take_profit ({}) > stop_loss ({})",
+                                tp.limit_price, sl.stop_price
+                            ),
+                        );
+                    } else if order.side == OrderSide::Buy && tp.limit_price >= sl.stop_price {
+                        record(
+                            "oco_leg_geometry",
+                            false,
+                            format!(
+                                "buy-to-cover OCO exit requires take_profit ({}) < stop_loss ({})",
+                                tp.limit_price, sl.stop_price
+                            ),
+                        );
+                    }
                 }
             }
             _ => record(
