@@ -274,6 +274,14 @@ fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), GatewayError> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|e| GatewayError::Vault(format!("failed enforcing 0600 on vault file: {e}")))?;
+        let sync_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        fs::File::open(sync_dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| GatewayError::Vault(format!("failed syncing vault directory: {e}")))?;
     }
     Ok(())
 }

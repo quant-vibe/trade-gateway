@@ -36,7 +36,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use uuid::Uuid;
 
 const PREFERENCES_FILE_NAME: &str = "preferences.json";
@@ -46,6 +46,8 @@ const ALERT_DESTINATIONS_FILE_NAME: &str = "alert_destinations.json";
 const WASH_SALE_LOSSES_FILE_NAME: &str = "wash_sale_losses.json";
 const MAX_PERSISTED_WASH_SALE_LOSSES: usize = 2_000;
 const MAX_RESOLVED_PENDING_APPROVALS: usize = 500;
+pub const MAX_CONCURRENT_ALERT_DISPATCHES: usize = 64;
+pub const MAX_CONCURRENT_CALLBACK_DISPATCHES: usize = 64;
 pub const DEFAULT_READYZ_PROBE_TIMEOUT_MS: u64 = 3_500;
 const PLUGIN_HEALTH_CACHE_TTL: Duration = Duration::from_secs(120);
 pub const ALERT_VAULT_PLUGIN_ID: &str = "alert_destination";
@@ -304,7 +306,9 @@ pub struct GatewayState {
     pub alerts: RwLock<TradeAlertLedger>,
     alert_destinations: RwLock<BTreeMap<String, AlertDestinationRuntime>>,
     alert_http: reqwest::Client,
+    pub alert_dispatch_semaphore: Arc<Semaphore>,
     pub callback_http: reqwest::Client,
+    pub callback_dispatch_semaphore: Arc<Semaphore>,
     pub fill_callbacks: FillCallbackRegistry,
     pub seen_fills: AsyncMutex<SeenFillStore>,
     pub exit_plans: AsyncMutex<GatewayExitPlanStore>,
@@ -322,6 +326,15 @@ pub struct GatewayState {
     pub order_gate_lock: AsyncMutex<()>,
     /// Latest broker readiness health snapshot recorded by `/readyz`, read lock-free/non-blocking by `/healthz`.
     cached_plugin_health: RwLock<Option<(String, HealthStatus, Instant)>>,
+}
+
+fn fail_closed_kill_switch(reason: &str) -> KillSwitchState {
+    KillSwitchState {
+        enabled: true,
+        reason: reason.to_string(),
+        allow_risk_reducing_closes: true,
+        updated_at_utc: Utc::now().to_rfc3339(),
+    }
 }
 
 impl GatewayState {
@@ -362,7 +375,7 @@ impl GatewayState {
                         if let Some(q) = quarantine_corrupt_file(&kill_switch_path) {
                             quarantined_files.push(q);
                         }
-                        KillSwitchState::default()
+                        fail_closed_kill_switch("corrupt or unreadable kill_switch.json (fail-closed)")
                     }
                 },
                 Ok(None) => KillSwitchState::default(),
@@ -373,7 +386,7 @@ impl GatewayState {
                     if let Some(q) = quarantine_corrupt_file(&kill_switch_path) {
                         quarantined_files.push(q);
                     }
-                    KillSwitchState::default()
+                    fail_closed_kill_switch("corrupt or unreadable kill_switch.json (fail-closed)")
                 }
             };
 
@@ -483,7 +496,11 @@ impl GatewayState {
             alerts: RwLock::new(TradeAlertLedger::default()),
             alert_destinations: RwLock::new(alert_destinations),
             alert_http,
+            alert_dispatch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ALERT_DISPATCHES)),
             callback_http,
+            callback_dispatch_semaphore: Arc::new(Semaphore::new(
+                MAX_CONCURRENT_CALLBACK_DISPATCHES,
+            )),
             fill_callbacks,
             seen_fills: AsyncMutex::new(seen_fills),
             exit_plans: AsyncMutex::new(exit_plans),
@@ -693,10 +710,9 @@ impl GatewayState {
     }
 
     pub fn current_kill_switch(&self) -> KillSwitchState {
-        self.kill_switch
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.kill_switch.read().map(|g| g.clone()).unwrap_or_else(|_| {
+            fail_closed_kill_switch("kill switch lock poisoned (fail-closed)")
+        })
     }
 
     pub fn set_kill_switch(
@@ -749,6 +765,9 @@ impl GatewayState {
     }
 
     /// Validate, persist (`0600`), and atomically activate updated [`UserTradingPreferences`].
+    ///
+    /// Lock ordering: always `preferences` then `risk_policy`, held across atomic disk persistence
+    /// so concurrent updates cannot reorder disk vs in-memory state.
     pub fn update_preferences(
         &self,
         mut prefs: UserTradingPreferences,
@@ -756,15 +775,18 @@ impl GatewayState {
         prefs.validate()?;
         prefs.updated_at_utc = Utc::now().to_rfc3339();
         let prefs_path = self.config.vault_dir.join(PREFERENCES_FILE_NAME);
-        prefs.save_file_atomic(&prefs_path)?;
-
         let updated_risk = prefs.to_risk_policy(self.config.environment);
-        if let Ok(mut g) = self.preferences.write() {
-            *g = prefs.clone();
-        }
-        if let Ok(mut g) = self.risk_policy.write() {
-            *g = updated_risk;
-        }
+        let mut prefs_guard = self
+            .preferences
+            .write()
+            .map_err(|_| GatewayError::Vault("preferences lock poisoned".into()))?;
+        let mut risk_guard = self
+            .risk_policy
+            .write()
+            .map_err(|_| GatewayError::Vault("risk policy lock poisoned".into()))?;
+        prefs.save_file_atomic(&prefs_path)?;
+        *prefs_guard = prefs.clone();
+        *risk_guard = updated_risk;
         Ok(prefs)
     }
 
@@ -815,34 +837,43 @@ impl GatewayState {
         reason: String,
         request: OrderRequest,
     ) -> Result<PendingApprovalOrder, GatewayError> {
-        if let Some(existing) =
-            self.find_pending_approval_by_client_id(plugin_id, &request.client_order_id)
-        {
-            return Ok(existing);
-        }
-        let approval = PendingApprovalOrder {
-            approval_id: format!("apr-{}", Uuid::new_v4()),
-            plugin_id: plugin_id.to_string(),
-            environment: self.config.environment,
-            canonical_symbol: canonical_symbol.clone(),
-            estimated_notional,
-            reason: self.scrub_error_text(&reason),
-            status: ApprovalStatus::Pending,
-            created_at_utc: Utc::now().to_rfc3339(),
-            resolved_at_utc: None,
-            resolution_note: None,
-            broker_order_id: None,
-            request,
-        };
-        {
+        let approval = {
             let mut g = self
                 .pending_approvals
                 .write()
                 .map_err(|_| GatewayError::Vault("approval queue lock poisoned".into()))?;
-            g.insert(approval.approval_id.clone(), approval.clone());
-            prune_resolved_approvals(&mut g);
-            self.persist_approvals_map(&g)?;
-        }
+            if let Some(existing) = g
+                .values()
+                .find(|p| {
+                    p.status == ApprovalStatus::Pending
+                        && p.plugin_id == plugin_id
+                        && p.request.client_order_id == request.client_order_id
+                })
+                .cloned()
+            {
+                return Ok(existing);
+            }
+            let approval = PendingApprovalOrder {
+                approval_id: format!("apr-{}", Uuid::new_v4()),
+                plugin_id: plugin_id.to_string(),
+                environment: self.config.environment,
+                canonical_symbol: canonical_symbol.clone(),
+                estimated_notional,
+                reason: self.scrub_error_text(&reason),
+                status: ApprovalStatus::Pending,
+                created_at_utc: Utc::now().to_rfc3339(),
+                resolved_at_utc: None,
+                resolution_note: None,
+                broker_order_id: None,
+                request,
+            };
+            let mut next = g.clone();
+            next.insert(approval.approval_id.clone(), approval.clone());
+            prune_resolved_approvals(&mut next);
+            self.persist_approvals_map(&next)?;
+            *g = next;
+            approval
+        };
         self.emit_alert(
             TradeAlertKind::OrderPendingApproval,
             plugin_id,
@@ -884,8 +915,9 @@ impl GatewayState {
             .pending_approvals
             .write()
             .map_err(|_| GatewayError::Vault("approval queue lock poisoned".into()))?;
+        let mut next = guard.clone();
         let resolved = {
-            let item = guard.get_mut(approval_id.trim()).ok_or_else(|| {
+            let item = next.get_mut(approval_id.trim()).ok_or_else(|| {
                 GatewayError::NotFound(format!("approval {approval_id:?} not found"))
             })?;
             if item.status != ApprovalStatus::Pending {
@@ -900,8 +932,9 @@ impl GatewayState {
             item.broker_order_id = broker_order_id;
             item.clone()
         };
-        prune_resolved_approvals(&mut guard);
-        self.persist_approvals_map(&guard)?;
+        prune_resolved_approvals(&mut next);
+        self.persist_approvals_map(&next)?;
+        *guard = next;
         Ok(resolved)
     }
 
@@ -943,7 +976,8 @@ impl GatewayState {
                 .alert_destinations
                 .write()
                 .map_err(|_| GatewayError::Vault("alert destinations lock poisoned".into()))?;
-            g.insert(
+            let mut next = g.clone();
+            next.insert(
                 dest_id,
                 AlertDestinationRuntime {
                     status: status.clone(),
@@ -951,7 +985,8 @@ impl GatewayState {
                     vault_environment: vault_env,
                 },
             );
-            self.persist_alert_destinations_map(&g)?;
+            self.persist_alert_destinations_map(&next)?;
+            *g = next;
         }
         Ok(status)
     }
@@ -1012,11 +1047,21 @@ impl GatewayState {
                 let Some(url_secret) = secrets.get("endpoint_url").cloned() else {
                     continue;
                 };
+                let Ok(permit) = Arc::clone(&self.alert_dispatch_semaphore).try_acquire_owned()
+                else {
+                    tracing::warn!(
+                        alert_id = %stored.alert_id,
+                        destination_id = %dest.status.destination_id,
+                        "alert delivery concurrency cap reached; dropping best-effort destination dispatch"
+                    );
+                    continue;
+                };
                 let bearer_opt = secrets.get("bearer_token").cloned();
                 let http = self.alert_http.clone();
                 let alert_clone = stored.clone();
                 let kind = dest.status.kind;
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let mut headers = HeaderMap::new();
                     if let Some(tok) = bearer_opt {
                         if let Ok(mut val) =
@@ -1059,52 +1104,68 @@ impl GatewayState {
 
         // Best-effort async delivery to opt-in NotifyHub (gRPC-Web/JSON + HMAC) when configured.
         if let Some(nh_cfg) = self.config.notify_hub.clone() {
-            let http = self.alert_http.clone();
-            let alert_clone = stored.clone();
-            tokio::spawn(async move {
-                let receipt = dispatch_trade_alert(&http, &nh_cfg, &alert_clone).await;
-                if receipt.ok {
-                    tracing::info!(
-                        alert_id = %alert_clone.alert_id,
-                        kind = alert_clone.kind.as_str(),
-                        transport = %receipt.transport,
-                        detail = %receipt.detail,
-                        "dispatched trade gateway alert via NotifyHub"
-                    );
-                } else {
-                    tracing::warn!(
-                        alert_id = %alert_clone.alert_id,
-                        kind = alert_clone.kind.as_str(),
-                        transport = %receipt.transport,
-                        detail = %receipt.detail,
-                        "NotifyHub trade gateway alert delivery failed"
-                    );
-                }
-            });
+            if let Ok(permit) = Arc::clone(&self.alert_dispatch_semaphore).try_acquire_owned() {
+                let http = self.alert_http.clone();
+                let alert_clone = stored.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let receipt = dispatch_trade_alert(&http, &nh_cfg, &alert_clone).await;
+                    if receipt.ok {
+                        tracing::info!(
+                            alert_id = %alert_clone.alert_id,
+                            kind = alert_clone.kind.as_str(),
+                            transport = %receipt.transport,
+                            detail = %receipt.detail,
+                            "dispatched trade gateway alert via NotifyHub"
+                        );
+                    } else {
+                        tracing::warn!(
+                            alert_id = %alert_clone.alert_id,
+                            kind = alert_clone.kind.as_str(),
+                            transport = %receipt.transport,
+                            detail = %receipt.detail,
+                            "NotifyHub trade gateway alert delivery failed"
+                        );
+                    }
+                });
+            } else {
+                tracing::warn!(
+                    alert_id = %stored.alert_id,
+                    "alert delivery concurrency cap reached; dropping best-effort NotifyHub dispatch"
+                );
+            }
         }
 
         // Best-effort async delivery to opt-in Bark (`QUANT_BARK_URL`) when configured.
         if let Some(bark_cfg) = self.config.bark.clone() {
-            let http = self.alert_http.clone();
-            let alert_clone = stored.clone();
-            tokio::spawn(async move {
-                let receipt = dispatch_bark_alert(&http, &bark_cfg, &alert_clone).await;
-                if receipt.ok {
-                    tracing::info!(
-                        alert_id = %alert_clone.alert_id,
-                        kind = alert_clone.kind.as_str(),
-                        detail = %receipt.detail,
-                        "dispatched trade gateway alert via Bark"
-                    );
-                } else {
-                    tracing::warn!(
-                        alert_id = %alert_clone.alert_id,
-                        kind = alert_clone.kind.as_str(),
-                        detail = %receipt.detail,
-                        "Bark trade gateway alert delivery failed"
-                    );
-                }
-            });
+            if let Ok(permit) = Arc::clone(&self.alert_dispatch_semaphore).try_acquire_owned() {
+                let http = self.alert_http.clone();
+                let alert_clone = stored.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let receipt = dispatch_bark_alert(&http, &bark_cfg, &alert_clone).await;
+                    if receipt.ok {
+                        tracing::info!(
+                            alert_id = %alert_clone.alert_id,
+                            kind = alert_clone.kind.as_str(),
+                            detail = %receipt.detail,
+                            "dispatched trade gateway alert via Bark"
+                        );
+                    } else {
+                        tracing::warn!(
+                            alert_id = %alert_clone.alert_id,
+                            kind = alert_clone.kind.as_str(),
+                            detail = %receipt.detail,
+                            "Bark trade gateway alert delivery failed"
+                        );
+                    }
+                });
+            } else {
+                tracing::warn!(
+                    alert_id = %stored.alert_id,
+                    "alert delivery concurrency cap reached; dropping best-effort Bark dispatch"
+                );
+            }
         }
 
         stored

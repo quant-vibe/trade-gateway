@@ -33,8 +33,8 @@ use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::Sha256;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +49,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_FILL_POLL_INTERVAL_SECS: u64 = 10;
 pub const MAX_SEEN_FILL_IDS: usize = 10_000;
+pub const MAX_TRACKED_ORDER_IDS: usize = MAX_SEEN_FILL_IDS;
+pub const MAX_CALLBACK_FILL_DELIVERY_ROUNDS: u32 = 5;
 pub const DEFAULT_CALLBACK_RETRY_ATTEMPTS: usize = 4;
 pub const DEFAULT_CALLBACK_RETRY_BASE_MS: u64 = 250;
 pub const HEADER_GATEWAY_TIMESTAMP: &str = "X-Gateway-Timestamp";
@@ -225,8 +227,9 @@ fn is_valid_rfc1123_label(label: &str) -> bool {
 
 /// Compute `X-Gateway-Signature` (`sha256=<lowercase hex>`) over `"{timestamp_secs}.{body}"`.
 pub fn sign_fill_callback_payload(secret: &str, timestamp_secs: i64, body: &[u8]) -> String {
+    let trimmed = secret.trim();
     let mut mac =
-        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC-SHA256 accepts any key length");
+        HmacSha256::new_from_slice(trimmed.as_bytes()).expect("HMAC-SHA256 accepts any key length");
     let ts_str = timestamp_secs.to_string();
     mac.update(ts_str.as_bytes());
     mac.update(b".");
@@ -242,10 +245,11 @@ pub fn verify_fill_callback_signature(
     body: &[u8],
     signature_header: &str,
 ) -> bool {
-    if secret.trim().is_empty() {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let expected = sign_fill_callback_payload(secret, timestamp_secs, body);
+    let expected = sign_fill_callback_payload(trimmed, timestamp_secs, body);
     let provided = signature_header.trim();
     if expected.len() != provided.len() {
         return false;
@@ -259,12 +263,18 @@ pub struct SeenFillStore {
     path: PathBuf,
     primed_plugins: HashSet<String>,
     tracked_order_ids: HashSet<String>,
+    tracked_order_queue: VecDeque<String>,
     seen_set: HashSet<String>,
     seen_queue: VecDeque<String>,
     /// Cumulative filled quantity watermark per `order_id` so instant-fill synthetic IDs,
     /// Alpaca WS `execution_id`s, and `/v2/account/activities/FILL` IDs for the SAME fill
     /// state never trigger duplicate callbacks, while larger partial fills still dispatch!
     order_fill_watermark: BTreeMap<String, FixedDecimal>,
+    /// Currently dispatching `fill_id -> (order_id, parsed_filled_qty)` entries to avoid
+    /// concurrent duplicate callbacks before `finish_event` commits `fill_id` as seen.
+    in_flight_fills: HashMap<String, (String, Option<FixedDecimal>)>,
+    /// Failed callback delivery round counts per `fill_id` for bounded retry across polls.
+    failed_delivery_rounds: BTreeMap<String, u32>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -311,9 +321,12 @@ impl SeenFillStore {
                 path,
                 primed_plugins: HashSet::new(),
                 tracked_order_ids: HashSet::new(),
+                tracked_order_queue: VecDeque::new(),
                 seen_set,
                 seen_queue,
                 order_fill_watermark: BTreeMap::new(),
+                in_flight_fills: HashMap::new(),
+                failed_delivery_rounds: BTreeMap::new(),
             },
             quarantined,
         )
@@ -324,11 +337,28 @@ impl SeenFillStore {
     }
 
     /// Track an order ID submitted after startup or still open at startup so its fills always dispatch.
+    /// Bounded to [`MAX_TRACKED_ORDER_IDS`] with FIFO eviction.
     pub fn track_order_id(&mut self, order_id: &str) {
         let clean = order_id.trim();
-        if !clean.is_empty() {
-            self.tracked_order_ids.insert(clean.to_string());
+        if clean.is_empty() {
+            return;
         }
+        if self.tracked_order_ids.insert(clean.to_string()) {
+            self.tracked_order_queue.push_back(clean.to_string());
+            while self.tracked_order_queue.len() > MAX_TRACKED_ORDER_IDS {
+                if let Some(evicted) = self.tracked_order_queue.pop_front() {
+                    self.tracked_order_ids.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    pub fn tracked_order_count(&self) -> usize {
+        self.tracked_order_ids.len()
+    }
+
+    pub fn is_order_tracked(&self, order_id: &str) -> bool {
+        self.tracked_order_ids.contains(order_id.trim())
     }
 
     /// Prime historical fills on startup for `plugin_id`.
@@ -353,14 +383,10 @@ impl SeenFillStore {
             if clean.is_empty() {
                 continue;
             }
-            if self.tracked_order_ids.contains(&f.order_id) {
-                // Only record pre-existing partial fills for open orders so we don't replay
-                // an already-completed historical partial fill, while any NEW fill_id on that
-                // open order after startup will be unseen and will dispatch immediately.
-                if self.insert_inner(clean) {
-                    changed = true;
-                }
-            } else if self.insert_inner(clean) {
+            // Record pre-existing fills (including already-completed historical partial fills on
+            // open orders) so we do not replay them on startup, while any new fill_id on an open
+            // order after startup remains unseen and dispatches immediately.
+            if self.insert_inner(clean) {
                 changed = true;
             }
         }
@@ -368,6 +394,107 @@ impl SeenFillStore {
         if changed {
             self.persist_best_effort();
         }
+    }
+
+    /// Begin processing a fill event without permanently marking `fill_id` seen yet.
+    ///
+    /// Returns `Some(true)` on the first attempt, `Some(false)` on a retry round after a prior
+    /// callback delivery failure, or `None` if already seen, superseded by an equal/larger
+    /// cumulative fill watermark, or already in flight.
+    pub fn begin_event(
+        &mut self,
+        order_id: &str,
+        fill_id: &str,
+        filled_qty: &str,
+    ) -> Option<bool> {
+        let clean_fill = fill_id.trim();
+        if clean_fill.is_empty()
+            || self.seen_set.contains(clean_fill)
+            || self.in_flight_fills.contains_key(clean_fill)
+        {
+            return None;
+        }
+        let clean_ord = order_id.trim();
+        let parsed_qty = FixedDecimal::from_str_rounded(filled_qty.trim())
+            .ok()
+            .filter(|q| q.is_positive());
+        if !clean_ord.is_empty() {
+            if let Some(qty) = parsed_qty {
+                if let Some(prev_qty) = self.order_fill_watermark.get(clean_ord) {
+                    if qty <= *prev_qty {
+                        if self.insert_inner(clean_fill) {
+                            self.persist_best_effort();
+                        }
+                        return None;
+                    }
+                }
+                if self
+                    .in_flight_fills
+                    .values()
+                    .any(|(ord, iq)| ord == clean_ord && iq.is_some_and(|q| qty <= q))
+                {
+                    return None;
+                }
+            }
+        }
+        let first_attempt = !self.failed_delivery_rounds.contains_key(clean_fill);
+        self.in_flight_fills
+            .insert(clean_fill.to_string(), (clean_ord.to_string(), parsed_qty));
+        Some(first_attempt)
+    }
+
+    /// Release an in-flight fill marker without consuming a retry round (e.g. dispatch queue full).
+    pub fn cancel_in_flight_event(&mut self, fill_id: &str) {
+        self.in_flight_fills.remove(fill_id.trim());
+    }
+
+    /// Finalize an in-flight fill event after callback delivery completes.
+    ///
+    /// Marks `fill_id` seen when `delivered_ok` is `true`, or once
+    /// [`MAX_CALLBACK_FILL_DELIVERY_ROUNDS`] failed rounds have elapsed. Returns `true` if the
+    /// fill is now marked seen, or `false` if left unseen for retry on a subsequent poll.
+    pub fn finish_event(
+        &mut self,
+        order_id: &str,
+        fill_id: &str,
+        filled_qty: &str,
+        delivered_ok: bool,
+    ) -> bool {
+        let clean_fill = fill_id.trim();
+        if clean_fill.is_empty() {
+            return false;
+        }
+        self.in_flight_fills.remove(clean_fill);
+        if delivered_ok {
+            self.failed_delivery_rounds.remove(clean_fill);
+            let _ = self.record_event_if_new(order_id, clean_fill, filled_qty);
+            return true;
+        }
+        let rounds = self
+            .failed_delivery_rounds
+            .entry(clean_fill.to_string())
+            .or_insert(0);
+        *rounds = rounds.saturating_add(1);
+        let current_rounds = *rounds;
+        if self.failed_delivery_rounds.len() > MAX_SEEN_FILL_IDS {
+            if let Some(first_key) = self.failed_delivery_rounds.keys().next().cloned() {
+                if first_key != clean_fill {
+                    self.failed_delivery_rounds.remove(&first_key);
+                }
+            }
+        }
+        if current_rounds >= MAX_CALLBACK_FILL_DELIVERY_ROUNDS {
+            self.failed_delivery_rounds.remove(clean_fill);
+            warn!(
+                fill_id = %clean_fill,
+                order_id = %order_id.trim(),
+                rounds = current_rounds,
+                "fill callback failed across maximum bounded delivery rounds; marking fill seen to stop unbounded retries"
+            );
+            let _ = self.record_event_if_new(order_id, clean_fill, filled_qty);
+            return true;
+        }
+        false
     }
 
     /// Record `fill_id` if unseen AND (when `order_id` + positive cumulative `filled_qty` are
@@ -612,26 +739,22 @@ pub fn detect_active_child_legs(
             return true;
         }
     }
-    let exit_side = match side {
-        OrderSide::Buy => OrderSide::Sell,
-        OrderSide::Sell => OrderSide::Buy,
-    };
+    let clean_order_id = order_id.trim();
+    if clean_order_id.is_empty() {
+        return false;
+    }
+    let _ = (symbol, side);
     for candidate in all_orders {
-        if candidate.id != order_id && !candidate.status.is_terminal() {
-            if candidate.parent_order_id.as_deref() == Some(order_id) {
-                return true;
-            }
-            if filled_order.is_some_and(|o| o.order_class == OrderClass::Bracket)
-                && canonical_symbol_eq(&candidate.symbol, symbol)
-                && candidate.side == exit_side
-                && matches!(candidate.order_class, OrderClass::Bracket | OrderClass::Oco)
-            {
+        if candidate.id != clean_order_id && !candidate.status.is_terminal() {
+            let matches_parent = candidate.parent_order_id.as_deref() == Some(clean_order_id)
+                || filled_order.is_some_and(|o| o.legs.iter().any(|l| l.id == candidate.id));
+            if matches_parent {
                 return true;
             }
         }
         for leg in &candidate.legs {
             if !leg.status.is_terminal()
-                && leg.parent_order_id.as_deref() == Some(order_id)
+                && leg.parent_order_id.as_deref() == Some(clean_order_id)
             {
                 return true;
             }
@@ -781,7 +904,8 @@ pub async fn dispatch_signed_callback_to_url(
     max_attempts: usize,
     base_backoff: Duration,
 ) -> Result<(), String> {
-    if signing_secret.trim().is_empty() {
+    let signing_secret = signing_secret.trim();
+    if signing_secret.is_empty() {
         return Err(
             "refusing unsigned fill callback dispatch: TRADE_GATEWAY_AUTH_TOKEN is not configured"
                 .to_string(),
@@ -923,16 +1047,26 @@ pub fn parse_alpaca_trade_update_event(
         "equity"
     }
     .to_string();
-    let side_raw = order
-        .get("side")
-        .and_then(Value::as_str)
-        .unwrap_or("buy")
-        .trim()
-        .to_ascii_lowercase();
-    let side = if side_raw.starts_with("sell") {
-        "sell"
-    } else {
-        "buy"
+    let Some(side_raw) = order.get("side").and_then(Value::as_str) else {
+        warn!(
+            plugin_id = %plugin_id,
+            order_id = %order_id,
+            "ignoring Alpaca trade_updates event missing order.side"
+        );
+        return None;
+    };
+    let side = match side_raw.trim().to_ascii_lowercase().as_str() {
+        "buy" => "buy",
+        "sell" | "sell_short" | "sell_short_exempt" => "sell",
+        other => {
+            warn!(
+                plugin_id = %plugin_id,
+                order_id = %order_id,
+                side = %other,
+                "ignoring Alpaca trade_updates event with unknown order.side"
+            );
+            return None;
+        }
     }
     .to_string();
     // Prefer cumulative `order.filled_qty` when positive so partial fills (e.g. 7/10 then 3/10)
@@ -1015,7 +1149,8 @@ pub fn parse_alpaca_trade_update_event(
 }
 
 /// Poll one broker plugin once, priming historical fills on first observation and returning any
-/// newly observed [`OrderFillCallbackEvent`]s (already recorded in `SeenFillStore`).
+/// newly observed [`OrderFillCallbackEvent`]s (marked seen in `SeenFillStore` only after all
+/// registered callback URLs succeed or bounded delivery rounds are exhausted).
 pub async fn poll_plugin_once(
     state: &Arc<GatewayState>,
     plugin: &Arc<dyn BrokerPlugin>,
@@ -1074,21 +1209,30 @@ pub async fn poll_plugin_once(
     // Iterate oldest-to-newest so callbacks fire in chronological fill order.
     for fill in fills.iter().rev() {
         let mut event = build_callback_event_from_fill(&plugin_id, fill, &all_orders);
-        let is_new = {
+        let first_attempt = {
             let mut guard = state.seen_fills.lock().await;
-            guard.record_event_if_new(&event.order_id, &event.fill_id, &event.filled_qty)
+            guard.begin_event(&event.order_id, &event.fill_id, &event.filled_qty)
         };
-        if !is_new {
+        let Some(first_attempt) = first_attempt else {
             continue;
-        }
+        };
         // Primary gateway-owned exit arming runs BEFORE callback dispatch so exits arm with zero
         // hop latency even if quant-agent is offline or restarting.
         arm_exit_on_fill_event(state, plugin, &mut event).await;
+        if first_attempt {
+            emit_order_filled_alert(state, &event);
+        }
+        let delivered_ok = dispatch_fill_callbacks_only(state, &event).await;
+        {
+            let mut guard = state.seen_fills.lock().await;
+            guard.finish_event(
+                &event.order_id,
+                &event.fill_id,
+                &event.filled_qty,
+                delivered_ok,
+            );
+        }
         events.push(event);
-    }
-
-    for ev in &events {
-        emit_fill_alert_and_dispatch(state, ev).await;
     }
 
     // Drive retry-pending plans, partial-fill reconciliation, software stops, and next-open
@@ -1097,12 +1241,7 @@ pub async fn poll_plugin_once(
     events
 }
 
-/// Emit `OrderFilled` alert and dispatch a deduplicated [`OrderFillCallbackEvent`] to all
-/// registered callback endpoints.
-pub async fn emit_fill_alert_and_dispatch(
-    state: &GatewayState,
-    event: &OrderFillCallbackEvent,
-) {
+fn emit_order_filled_alert(state: &GatewayState, event: &OrderFillCallbackEvent) {
     let notional = FixedDecimal::from_str_rounded(&event.filled_qty)
         .ok()
         .zip(FixedDecimal::from_str_rounded(&event.filled_avg_price).ok())
@@ -1124,26 +1263,34 @@ pub async fn emit_fill_alert_and_dispatch(
         notional,
         detail,
     );
+}
 
+/// Dispatch a signed [`OrderFillCallbackEvent`] to all registered callback URLs.
+/// Returns `true` iff there are no registered URLs or every URL accepted the event (`2xx`).
+pub async fn dispatch_fill_callbacks_only(
+    state: &GatewayState,
+    event: &OrderFillCallbackEvent,
+) -> bool {
     let urls = state.fill_callbacks.urls();
     if urls.is_empty() {
-        return;
+        return true;
     }
     let Some(secret) = state
         .config
         .auth_token
         .as_ref()
-        .map(|s| s.expose_secret().to_string())
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.expose_secret().trim().to_string())
+        .filter(|s| !s.is_empty())
     else {
         warn!(
             fill_id = %event.fill_id,
             "fill callback URL(s) configured but TRADE_GATEWAY_AUTH_TOKEN is missing; refusing unsigned dispatch"
         );
         state.fill_callbacks.record_failed();
-        return;
+        return false;
     };
 
+    let mut all_ok = true;
     for url in urls {
         match dispatch_signed_callback_to_url(
             &state.callback_http,
@@ -1167,6 +1314,7 @@ pub async fn emit_fill_alert_and_dispatch(
                 );
             }
             Err(err) => {
+                all_ok = false;
                 state.fill_callbacks.record_failed();
                 warn!(
                     plugin_id = %event.plugin_id,
@@ -1179,6 +1327,69 @@ pub async fn emit_fill_alert_and_dispatch(
             }
         }
     }
+    all_ok
+}
+
+/// Emit `OrderFilled` alert and dispatch a deduplicated [`OrderFillCallbackEvent`] to all
+/// registered callback endpoints. Returns `true` iff every registered URL accepted the event.
+pub async fn emit_fill_alert_and_dispatch(
+    state: &GatewayState,
+    event: &OrderFillCallbackEvent,
+) -> bool {
+    emit_order_filled_alert(state, event);
+    dispatch_fill_callbacks_only(state, event).await
+}
+
+/// Emit the `OrderFilled` alert (once per fill) and dispatch instant-fill HTTP callbacks on a
+/// bounded spawned task so HTTP order submission returns immediately after releasing
+/// `order_gate_lock` without risk of distributed deadlock.
+pub async fn dispatch_deduplicated_fill_event_async(
+    state: &Arc<GatewayState>,
+    event: OrderFillCallbackEvent,
+) {
+    let first_attempt = {
+        let mut guard = state.seen_fills.lock().await;
+        guard.begin_event(&event.order_id, &event.fill_id, &event.filled_qty)
+    };
+    let Some(first_attempt) = first_attempt else {
+        return;
+    };
+    if first_attempt {
+        emit_order_filled_alert(state, &event);
+    }
+    if !state.fill_callbacks.has_callbacks() {
+        let mut guard = state.seen_fills.lock().await;
+        guard.finish_event(&event.order_id, &event.fill_id, &event.filled_qty, true);
+        return;
+    }
+    match Arc::clone(&state.callback_dispatch_semaphore).try_acquire_owned() {
+        Ok(permit) => {
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let delivered_ok = dispatch_fill_callbacks_only(&st, &event).await;
+                let mut guard = st.seen_fills.lock().await;
+                guard.finish_event(
+                    &event.order_id,
+                    &event.fill_id,
+                    &event.filled_qty,
+                    delivered_ok,
+                );
+            });
+        }
+        Err(_) => {
+            warn!(
+                fill_id = %event.fill_id,
+                order_id = %event.order_id,
+                "instant-fill callback concurrency cap reached; leaving fill unseen for poller retry"
+            );
+            state
+                .seen_fills
+                .lock()
+                .await
+                .cancel_in_flight_event(&event.fill_id);
+        }
+    }
 }
 
 /// Process a single fill event pushed by a real-time broker WebSocket stream.
@@ -1186,16 +1397,16 @@ pub async fn handle_realtime_fill_event(
     state: &Arc<GatewayState>,
     mut event: OrderFillCallbackEvent,
 ) -> bool {
-    let is_new = {
+    let first_attempt = {
         let mut guard = state.seen_fills.lock().await;
-        guard.record_event_if_new(&event.order_id, &event.fill_id, &event.filled_qty)
+        guard.begin_event(&event.order_id, &event.fill_id, &event.filled_qty)
     };
-    if !is_new {
+    let Some(first_attempt) = first_attempt else {
         return false;
-    }
+    };
 
     // If the WS payload did not report active child legs directly on `order.legs`, do a quick
-    // open-order correlation check for bracket orders so we never under-report active child legs.
+    // open-order correlation check for bracket orders strictly matching `parent_order_id`.
     if !event.has_active_child_legs && event.order_class == "bracket" {
         if let Ok(plugin) = state.registry.resolve(Some(&event.plugin_id)) {
             if let Ok(open_orders) = plugin
@@ -1206,20 +1417,28 @@ pub async fn handle_realtime_fill_event(
                 })
                 .await
             {
-                let side = if event.side == "sell" {
-                    OrderSide::Sell
-                } else {
-                    OrderSide::Buy
+                let side_opt = match event.side.trim().to_ascii_lowercase().as_str() {
+                    "buy" => Some(OrderSide::Buy),
+                    "sell" | "sell_short" | "sell_short_exempt" => Some(OrderSide::Sell),
+                    _ => None,
                 };
-                if detect_active_child_legs(None, &event.order_id, &event.symbol, side, &open_orders)
-                    || open_orders.iter().any(|o| {
+                if let Some(side) = side_opt {
+                    let clean_order_id = event.order_id.trim();
+                    if detect_active_child_legs(
+                        None,
+                        clean_order_id,
+                        &event.symbol,
+                        side,
+                        &open_orders,
+                    ) || open_orders.iter().any(|o| {
                         !o.status.is_terminal()
+                            && o.parent_order_id.as_deref() == Some(clean_order_id)
                             && canonical_symbol_eq(&o.symbol, &event.symbol)
                             && o.side != side
                             && matches!(o.order_class, OrderClass::Bracket | OrderClass::Oco)
-                    })
-                {
-                    event.has_active_child_legs = true;
+                    }) {
+                        event.has_active_child_legs = true;
+                    }
                 }
             }
         }
@@ -1230,7 +1449,19 @@ pub async fn handle_realtime_fill_event(
         arm_exit_on_fill_event(state, &plugin, &mut event).await;
     }
 
-    emit_fill_alert_and_dispatch(state, &event).await;
+    if first_attempt {
+        emit_order_filled_alert(state, &event);
+    }
+    let delivered_ok = dispatch_fill_callbacks_only(state, &event).await;
+    {
+        let mut guard = state.seen_fills.lock().await;
+        guard.finish_event(
+            &event.order_id,
+            &event.fill_id,
+            &event.filled_qty,
+            delivered_ok,
+        );
+    }
     true
 }
 
@@ -1244,6 +1475,54 @@ fn is_alpaca_ws_auth_rejected(raw_json: &str) -> bool {
             .and_then(|d| d.get("status"))
             .and_then(Value::as_str)
             .is_some_and(|st| st.eq_ignore_ascii_case("unauthorized"))
+}
+
+fn spawn_realtime_fill_handler(
+    state: &Arc<GatewayState>,
+    plugin_id: &str,
+    ev: OrderFillCallbackEvent,
+) {
+    match Arc::clone(&state.callback_dispatch_semaphore).try_acquire_owned() {
+        Ok(permit) => {
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = handle_realtime_fill_event(&st, ev).await;
+            });
+        }
+        Err(_) => {
+            warn!(
+                plugin_id = %plugin_id,
+                fill_id = %ev.fill_id,
+                order_id = %ev.order_id,
+                "WS fill dispatch concurrency cap reached; leaving fill unseen for poller fallback"
+            );
+        }
+    }
+}
+
+/// Compute a non-reversible SHA-256 fingerprint for a stream specification (including endpoint and
+/// credentials) so rotated credentials rotate the active WebSocket task without storing secrets.
+pub fn trade_updates_stream_fingerprint(spec: &TradeUpdatesStreamSpec) -> String {
+    let mut hasher = Sha256::new();
+    match spec {
+        TradeUpdatesStreamSpec::Alpaca {
+            plugin_id,
+            ws_url,
+            api_key,
+            api_secret,
+        } => {
+            hasher.update(b"alpaca\0");
+            hasher.update(plugin_id.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(ws_url.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(api_key.expose_secret().as_bytes());
+            hasher.update(b"\0");
+            hasher.update(api_secret.expose_secret().as_bytes());
+        }
+    }
+    hex::encode(hasher.finalize())
 }
 
 async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSpec) {
@@ -1319,7 +1598,7 @@ async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSp
                                 break;
                             }
                             if let Some(ev) = parse_alpaca_trade_update_event(&plugin_id, txt.as_str()) {
-                                let _ = handle_realtime_fill_event(&state, ev).await;
+                                spawn_realtime_fill_handler(&state, &plugin_id, ev);
                             }
                         }
                         Ok(Message::Binary(bin)) => {
@@ -1329,7 +1608,7 @@ async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSp
                                     break;
                                 }
                                 if let Some(ev) = parse_alpaca_trade_update_event(&plugin_id, txt) {
-                                    let _ = handle_realtime_fill_event(&state, ev).await;
+                                    spawn_realtime_fill_handler(&state, &plugin_id, ev);
                                 }
                             }
                         }
@@ -1370,7 +1649,8 @@ async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSp
 /// [`tokio::task::JoinHandle`] so tests can cleanly abort it when done.
 pub fn spawn_fill_watcher(state: Arc<GatewayState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut active_ws_keys: HashSet<String> = HashSet::new();
+        let mut active_ws_keys: HashMap<String, (String, tokio::task::JoinHandle<()>)> =
+            HashMap::new();
 
         // Initial prime pass across all currently registered plugins before starting streams.
         for plugin in state.registry.list_plugins() {
@@ -1382,22 +1662,44 @@ pub fn spawn_fill_watcher(state: Arc<GatewayState>) -> tokio::task::JoinHandle<(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
-            // Ensure every plugin exposing a trade_updates WebSocket stream has a live watcher task.
+            // Ensure every plugin exposing a trade_updates WebSocket stream has a live watcher task,
+            // rotating (abort + respawn) whenever the URL or credential fingerprint changes.
+            let mut seen_slots: HashSet<String> = HashSet::new();
             for plugin in state.registry.list_plugins() {
                 if let Some(spec) = plugin.trade_updates_stream() {
-                    let key = match &spec {
-                        TradeUpdatesStreamSpec::Alpaca {
-                            plugin_id, ws_url, ..
-                        } => format!("alpaca:{plugin_id}:{ws_url}"),
+                    let slot = match &spec {
+                        TradeUpdatesStreamSpec::Alpaca { plugin_id, .. } => {
+                            format!("alpaca:{plugin_id}")
+                        }
                     };
-                    if active_ws_keys.insert(key) {
+                    let fingerprint = trade_updates_stream_fingerprint(&spec);
+                    seen_slots.insert(slot.clone());
+                    let needs_spawn = match active_ws_keys.get(&slot) {
+                        Some((existing_fp, handle)) => {
+                            existing_fp != &fingerprint || handle.is_finished()
+                        }
+                        None => true,
+                    };
+                    if needs_spawn {
+                        if let Some((_, old_handle)) = active_ws_keys.remove(&slot) {
+                            old_handle.abort();
+                        }
                         let st = Arc::clone(&state);
-                        tokio::spawn(async move {
+                        let handle = tokio::spawn(async move {
                             run_alpaca_ws_loop(st, spec).await;
                         });
+                        active_ws_keys.insert(slot, (fingerprint, handle));
                     }
                 }
             }
+            active_ws_keys.retain(|slot, (_, handle)| {
+                if seen_slots.contains(slot) {
+                    true
+                } else {
+                    handle.abort();
+                    false
+                }
+            });
 
             ticker.tick().await;
 

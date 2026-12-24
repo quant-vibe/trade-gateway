@@ -5,7 +5,8 @@
 
 use crate::exit_arming::{arm_exit_on_fill_event, GatewayExitPlanStatus, GatewayPendingExitPlan};
 use crate::fill_watcher::{
-    build_callback_event_from_instant_order, emit_fill_alert_and_dispatch, find_order_recursive,
+    build_callback_event_from_instant_order, dispatch_deduplicated_fill_event_async,
+    find_order_recursive,
 };
 use crate::state::GatewayState;
 use crate::ui::{APP_CSS, APP_JS, INDEX_HTML};
@@ -29,7 +30,8 @@ use gateway_core::proto::{
 use gateway_core::{
     build_effective_replaced_order_request_with_open_orders, evaluate_pre_trade_policy,
     is_occ_option_symbol, ApprovalStatus, Asset, AssetClass, FillFilter, GatewayError,
-    HealthStatus, MarketClock, Order, OrderClass, OrderFilter, OrderRequest, OrderStatus,
+    HealthStatus, MarketClock, Order, OrderClass, OrderFillCallbackEvent, OrderFilter,
+    OrderRequest, OrderStatus,
     PendingApprovalOrder, PolicyContext, PolicyDecision, ReplaceOrderRequest,
     SaveAlertDestinationRequest, SaveCredentialsRequest, TradeAlertKind, UserTradingPreferences,
 };
@@ -409,22 +411,31 @@ async fn resolve_policy_clock_and_asset(
 }
 
 async fn submit_order_checked(
-    state: &GatewayState,
+    state: &Arc<GatewayState>,
     requested_plugin: Option<&str>,
     req: &OrderRequest,
     operator_approved: bool,
 ) -> Result<CheckedOrderSubmission, GatewayError> {
-    let _gate = state.order_gate_lock.lock().await;
-    submit_order_checked_locked(state, requested_plugin, req, operator_approved).await
+    let (submission, pending_fill) = {
+        let _gate = state.order_gate_lock.lock().await;
+        submit_order_checked_locked(state, requested_plugin, req, operator_approved).await?
+    };
+    // Dispatch instant-fill callback strictly AFTER dropping `order_gate_lock` so downstream
+    // callback handlers can call back into `trade-gateway` without distributed deadlock.
+    if let Some(event) = pending_fill {
+        dispatch_deduplicated_fill_event_async(state, event).await;
+    }
+    Ok(submission)
 }
 
 /// Caller MUST hold `state.order_gate_lock`.
+/// Returns any instant-fill callback event to be dispatched strictly AFTER `order_gate_lock` drops.
 async fn submit_order_checked_locked(
     state: &GatewayState,
     requested_plugin: Option<&str>,
     req: &OrderRequest,
     operator_approved: bool,
-) -> Result<CheckedOrderSubmission, GatewayError> {
+) -> Result<(CheckedOrderSubmission, Option<OrderFillCallbackEvent>), GatewayError> {
     let target_plugin = req.plugin_id.as_deref().or(requested_plugin);
     let plugin = state.registry.resolve(target_plugin)?;
     let plugin_meta = plugin.metadata();
@@ -440,15 +451,16 @@ async fn submit_order_checked_locked(
             .get(&plugin_meta.id, clean_cid)
             .cloned()
         {
-            return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
+            return Ok((CheckedOrderSubmission::IdempotentReplay(existing), None));
         }
         if !operator_approved {
             if let Some(existing_pending) =
                 state.find_pending_approval_by_client_id(&plugin_meta.id, clean_cid)
             {
-                return Ok(CheckedOrderSubmission::PendingApproval(Box::new(
-                    existing_pending,
-                )));
+                return Ok((
+                    CheckedOrderSubmission::PendingApproval(Box::new(existing_pending)),
+                    None,
+                ));
             }
         }
         match plugin.get_order_by_client_id(clean_cid).await {
@@ -458,7 +470,7 @@ async fn submit_order_checked_locked(
                     .lock()
                     .await
                     .record(&plugin_meta.id, clean_cid, existing.clone());
-                return Ok(CheckedOrderSubmission::IdempotentReplay(existing));
+                return Ok((CheckedOrderSubmission::IdempotentReplay(existing), None));
             }
             Ok(None) | Err(GatewayError::NotFound(_)) => {}
             Err(e) => return Err(e),
@@ -523,23 +535,34 @@ async fn submit_order_checked_locked(
     } else {
         Vec::new()
     };
-    // Determine whether this is a simple opening order carrying a gateway-managed exit plan
-    // (options, non-bracket brokers, or simple entries with AI target/stop prices).
+    // Determine whether this is a simple opening order (long Buy or short Sell) carrying a
+    // gateway-managed exit plan (options, non-bracket brokers, or simple entries with exit targets).
+    let existing_pos_qty = positions
+        .iter()
+        .filter(|p| gateway_core::canonical_symbol_eq(&p.symbol, &req.symbol))
+        .fold(gateway_core::FixedDecimal::ZERO, |acc, p| {
+            acc.saturating_add(p.qty)
+        });
+    let is_opening_side = match req.position_intent {
+        Some(
+            gateway_core::PositionIntent::BuyToClose | gateway_core::PositionIntent::SellToClose,
+        ) => false,
+        Some(gateway_core::PositionIntent::BuyToOpen | gateway_core::PositionIntent::SellToOpen) => {
+            true
+        }
+        None => match req.side {
+            gateway_core::OrderSide::Buy => !existing_pos_qty.is_negative(),
+            gateway_core::OrderSide::Sell => !existing_pos_qty.is_positive(),
+        },
+    };
     let needs_gateway_exit_plan = req.order_class == gateway_core::OrderClass::Simple
-        && req.side == gateway_core::OrderSide::Buy
-        && !matches!(
-            req.position_intent,
-            Some(
-                gateway_core::PositionIntent::BuyToClose
-                    | gateway_core::PositionIntent::SellToClose
-            )
-        )
+        && is_opening_side
         && (req.take_profit.is_some() || req.stop_loss.is_some());
 
     // On broker plugins that do not support native atomic brackets (e.g. Robinhood), permit
-    // opening simple orders ONLY when gateway write-ahead exit arming applies (`Buy` entry with
-    // explicit take_profit or stop_loss). Short `Simple` entries and bare `Simple` buys without
-    // exit legs fail closed when `require_bracket_on_entry` is enabled.
+    // opening simple orders ONLY when gateway write-ahead exit arming applies (opening Buy or Sell
+    // with explicit take_profit or stop_loss). Bare `Simple` entries without exit legs fail closed
+    // when `require_bracket_on_entry` is enabled.
     if effective_policy.require_bracket_on_entry
         && !plugin_meta.capabilities.supports_bracket_orders
         && needs_gateway_exit_plan
@@ -594,6 +617,7 @@ async fn submit_order_checked_locked(
                 // WRITE-AHEAD PERSISTENCE: durably persist the exit plan BEFORE submitting the
                 // entry order to the broker so container crashes mid-flight still recover & arm!
                 if let Some(plan) = GatewayPendingExitPlan::new_write_ahead(&plugin_meta.id, req) {
+                    let _arm = state.exit_arming_lock.lock().await;
                     state.exit_plans.lock().await.upsert(plan.clone())?;
                     write_ahead_plan = Some(plan);
                 }
@@ -605,7 +629,8 @@ async fn submit_order_checked_locked(
                         order: Box::new(order),
                     }),
                     Err(e) => {
-                        // On definitive non-retryable broker rejection, cancel write-ahead plan.
+                        // On definitive non-retryable broker rejection, cancel write-ahead plan
+                        // (re-reading under `exit_arming_lock` so we never clobber a concurrent fill).
                         // On ambiguous timeout/5xx (`Unavailable`), keep plan in `Submitting` so
                         // background reconciliation checks `get_order_by_client_id`!
                         if matches!(
@@ -617,9 +642,31 @@ async fn submit_order_checked_locked(
                                 | GatewayError::OrderRejected { .. }
                         ) {
                             if let Some(mut plan) = write_ahead_plan.take() {
-                                plan.status = GatewayExitPlanStatus::Canceled;
-                                plan.last_error = Some(state.scrub_error_text(&e.to_string()));
-                                let _ = state.exit_plans.lock().await.upsert(plan);
+                                let _arm = state.exit_arming_lock.lock().await;
+                                let mut store = state.exit_plans.lock().await;
+                                if let Some(mut existing) = store.get(&plan.plan_id) {
+                                    if existing.filled_qty.is_zero() && !existing.status.is_terminal()
+                                    {
+                                        existing.status = GatewayExitPlanStatus::Canceled;
+                                        existing.last_error =
+                                            Some(state.scrub_error_text(&e.to_string()));
+                                        if let Err(err) = store.upsert(existing) {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "failed persisting canceled write-ahead exit plan"
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    plan.status = GatewayExitPlanStatus::Canceled;
+                                    plan.last_error = Some(state.scrub_error_text(&e.to_string()));
+                                    if let Err(err) = store.upsert(plan) {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "failed persisting canceled write-ahead exit plan"
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(e)
@@ -659,7 +706,7 @@ async fn submit_order_checked_locked(
                 decision.estimated_notional,
                 decision.rejection_reasons.join("; "),
             );
-            Ok(CheckedOrderSubmission::PolicyRejected(decision))
+            Ok((CheckedOrderSubmission::PolicyRejected(decision), None))
         }
         Ok(PipelineOutcome::PendingApproval(decision)) => {
             let reason = decision
@@ -672,7 +719,10 @@ async fn submit_order_checked_locked(
                 reason,
                 req.clone(),
             )?;
-            Ok(CheckedOrderSubmission::PendingApproval(Box::new(pending)))
+            Ok((
+                CheckedOrderSubmission::PendingApproval(Box::new(pending)),
+                None,
+            ))
         }
         Ok(PipelineOutcome::Submitted {
             decision, order, ..
@@ -690,18 +740,43 @@ async fn submit_order_checked_locked(
                 seen.track_order_id(&order.id);
             }
             if let Some(mut plan) = write_ahead_plan.take() {
-                plan.entry_order_id = Some(order.id.clone());
-                if order.filled_qty.is_positive() {
-                    plan.filled_qty = order.filled_qty;
+                // Merge under `exit_arming_lock` (lock order: `order_gate_lock` -> `exit_arming_lock`
+                // -> `exit_plans`) so a concurrent WS fill that already armed/completed the plan is
+                // never clobbered back to `AwaitingFill`.
+                let _arm = state.exit_arming_lock.lock().await;
+                let mut store = state.exit_plans.lock().await;
+                if let Some(mut existing) = store.get(&plan.plan_id) {
+                    if existing
+                        .entry_order_id
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        existing.entry_order_id = Some(order.id.clone());
+                    }
+                    if order.filled_qty > existing.filled_qty {
+                        existing.filled_qty = order.filled_qty;
+                    }
+                    if existing.status == GatewayExitPlanStatus::Submitting {
+                        existing.status = GatewayExitPlanStatus::AwaitingFill;
+                    }
+                    plan = existing;
+                } else {
+                    plan.entry_order_id = Some(order.id.clone());
+                    if order.filled_qty.is_positive() {
+                        plan.filled_qty = order.filled_qty;
+                    }
+                    plan.status = GatewayExitPlanStatus::AwaitingFill;
                 }
-                plan.status = GatewayExitPlanStatus::AwaitingFill;
-                let _ = state.exit_plans.lock().await.upsert(plan);
+                if let Err(err) = store.upsert(plan) {
+                    tracing::warn!(error = %err, "failed persisting updated write-ahead exit plan");
+                }
             }
+            let mut pending_fill = None;
             if order.status == OrderStatus::Filled || order.filled_qty.is_positive() {
                 let recent_fills = plugin
                     .list_fills(&FillFilter {
                         symbol: Some(order.symbol.clone()),
-                        limit: Some(10),
+                        limit: Some(100),
                     })
                     .await
                     .unwrap_or_default();
@@ -709,13 +784,7 @@ async fn submit_order_checked_locked(
                     build_callback_event_from_instant_order(&plugin_meta.id, &order, &recent_fills);
                 // Primary gateway-owned exit arming runs immediately upon instant fill!
                 arm_exit_on_fill_event(state, &plugin, &mut event).await;
-                let is_new = {
-                    let mut seen = state.seen_fills.lock().await;
-                    seen.record_event_if_new(&event.order_id, &event.fill_id, &event.filled_qty)
-                };
-                if is_new {
-                    emit_fill_alert_and_dispatch(state, &event).await;
-                }
+                pending_fill = Some(event);
             } else {
                 state.emit_alert(
                     TradeAlertKind::OrderSubmitted,
@@ -733,7 +802,7 @@ async fn submit_order_checked_locked(
                     ),
                 );
             }
-            Ok(CheckedOrderSubmission::Submitted(order))
+            Ok((CheckedOrderSubmission::Submitted(order), pending_fill))
         }
         Err(e) => {
             if matches!(e, GatewayError::Unavailable(_)) {
@@ -999,14 +1068,24 @@ async fn replace_order_checked(
     };
     enforce_no_policy_weakening(&effective_req, &broker_validated)?;
 
-    // LAYER 3: Broker replacement execution
-    match plugin.replace_order(clean_id, req).await {
-        Ok(order) => {
-            let _ = state
+    // LAYER 3: Broker replacement execution (lock order: `order_gate_lock` -> `exit_arming_lock`).
+    let replace_res = {
+        let _arm = state.exit_arming_lock.lock().await;
+        let res = plugin.replace_order(clean_id, req).await;
+        if let Ok(ref order) = res {
+            if let Err(err) = state
                 .exit_plans
                 .lock()
                 .await
-                .on_exit_order_replaced(clean_id, &order);
+                .on_exit_order_replaced(clean_id, order)
+            {
+                tracing::warn!(order_id = %clean_id, error = %err, "failed persisting exit plan replacement");
+            }
+        }
+        res
+    };
+    match replace_res {
+        Ok(order) => {
             state.emit_alert(
                 TradeAlertKind::OrderSubmitted,
                 &plugin_meta.id,
@@ -1212,13 +1291,23 @@ async fn protobuf_rpc_endpoint(
             if let Err(e) = authorize_cancel_order(&state, &meta, &order_id) {
                 return proto_rpc_error_response(&state, req_id, e);
             }
-            match plugin.cancel_order(&order_id).await {
-                Ok(()) => {
-                    let _ = state
+            let cancel_res = {
+                let _arm = state.exit_arming_lock.lock().await;
+                let res = plugin.cancel_order(&order_id).await;
+                if res.is_ok() {
+                    if let Err(err) = state
                         .exit_plans
                         .lock()
                         .await
-                        .on_exit_order_explicitly_canceled(&order_id);
+                        .on_exit_order_explicitly_canceled(&order_id)
+                    {
+                        tracing::warn!(order_id = %order_id, error = %err, "failed persisting exit plan cancel");
+                    }
+                }
+                res
+            };
+            match cancel_res {
+                Ok(()) => {
                     let resp = PluginRpcResponse {
                         protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
                         request_id: req_id,
@@ -1819,13 +1908,23 @@ async fn cancel_order(
     if let Err(e) = authorize_cancel_order(&state, &meta, &id) {
         return error_response(&state, &headers, e);
     }
-    match plugin.cancel_order(&id).await {
-        Ok(()) => {
-            let _ = state
+    let cancel_res = {
+        let _arm = state.exit_arming_lock.lock().await;
+        let res = plugin.cancel_order(&id).await;
+        if res.is_ok() {
+            if let Err(err) = state
                 .exit_plans
                 .lock()
                 .await
-                .on_exit_order_explicitly_canceled(&id);
+                .on_exit_order_explicitly_canceled(&id)
+            {
+                tracing::warn!(order_id = %id, error = %err, "failed persisting exit plan cancel");
+            }
+        }
+        res
+    };
+    match cancel_res {
+        Ok(()) => {
             let proto = ProtoCancelOrderResponse {
                 canceled: true,
                 order_id: id.clone(),
@@ -2010,63 +2109,76 @@ async fn approve_pending_order(
             .and_then(|r| r.note)
     };
 
-    let _gate = state.order_gate_lock.lock().await;
-    let Some(pending) = state.get_approval(&approval_id) else {
-        return error_response(
-            &state,
-            &headers,
-            GatewayError::NotFound(format!("approval {approval_id:?} not found")),
-        );
-    };
-    if pending.status != ApprovalStatus::Pending {
-        return error_response(
-            &state,
-            &headers,
-            GatewayError::Conflict(format!(
-                "approval {approval_id:?} is already resolved ({:?})",
-                pending.status
-            )),
-        );
-    }
-
-    match submit_order_checked_locked(&state, Some(&pending.plugin_id), &pending.request, true)
-        .await
-    {
-        Ok(CheckedOrderSubmission::Submitted(order))
-        | Ok(CheckedOrderSubmission::IdempotentReplay(order)) => {
-            let resolved = match state.resolve_approval(
-                &approval_id,
-                ApprovalStatus::Approved,
-                note,
-                Some(order.id.clone()),
-            ) {
-                Ok(r) => Some(r),
-                Err(e) => return error_response(&state, &headers, e),
-            };
-            let proto = ProtoOrder::from(order.clone());
-            negotiated_ok(
+    let (response, pending_fill) = {
+        let _gate = state.order_gate_lock.lock().await;
+        let Some(pending) = state.get_approval(&approval_id) else {
+            return error_response(
+                &state,
                 &headers,
-                StatusCode::OK,
-                &proto,
-                &json!({
-                    "approved": true,
-                    "approval": resolved,
-                    "order": order,
-                }),
-            )
+                GatewayError::NotFound(format!("approval {approval_id:?} not found")),
+            );
+        };
+        if pending.status != ApprovalStatus::Pending {
+            return error_response(
+                &state,
+                &headers,
+                GatewayError::Conflict(format!(
+                    "approval {approval_id:?} is already resolved ({:?})",
+                    pending.status
+                )),
+            );
         }
-        Ok(CheckedOrderSubmission::PolicyRejected(decision)) => error_response(
-            &state,
-            &headers,
-            GatewayError::PolicyRejected(decision.rejection_reasons.join("; ")),
-        ),
-        Ok(CheckedOrderSubmission::PendingApproval(_)) => error_response(
-            &state,
-            &headers,
-            GatewayError::Conflict("unexpected recursive pending approval".into()),
-        ),
-        Err(e) => error_response(&state, &headers, e),
+
+        match submit_order_checked_locked(&state, Some(&pending.plugin_id), &pending.request, true)
+            .await
+        {
+            Ok((CheckedOrderSubmission::Submitted(order), pending_fill))
+            | Ok((CheckedOrderSubmission::IdempotentReplay(order), pending_fill)) => {
+                let resolved = match state.resolve_approval(
+                    &approval_id,
+                    ApprovalStatus::Approved,
+                    note,
+                    Some(order.id.clone()),
+                ) {
+                    Ok(r) => Some(r),
+                    Err(e) => return error_response(&state, &headers, e),
+                };
+                let proto = ProtoOrder::from(order.clone());
+                let resp = negotiated_ok(
+                    &headers,
+                    StatusCode::OK,
+                    &proto,
+                    &json!({
+                        "approved": true,
+                        "approval": resolved,
+                        "order": order,
+                    }),
+                );
+                (resp, pending_fill)
+            }
+            Ok((CheckedOrderSubmission::PolicyRejected(decision), _)) => (
+                error_response(
+                    &state,
+                    &headers,
+                    GatewayError::PolicyRejected(decision.rejection_reasons.join("; ")),
+                ),
+                None,
+            ),
+            Ok((CheckedOrderSubmission::PendingApproval(_), _)) => (
+                error_response(
+                    &state,
+                    &headers,
+                    GatewayError::Conflict("unexpected recursive pending approval".into()),
+                ),
+                None,
+            ),
+            Err(e) => (error_response(&state, &headers, e), None),
+        }
+    };
+    if let Some(event) = pending_fill {
+        dispatch_deduplicated_fill_event_async(&state, event).await;
     }
+    response
 }
 
 /// Reject a Stage B pending order (`POST /v1/approvals/{id}/reject`) — serialized under
