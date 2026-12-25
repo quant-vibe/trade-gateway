@@ -915,6 +915,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -924,6 +925,7 @@ dependencies = [
  "gateway-plugin-sdk",
  "hex",
  "hmac",
+ "percent-encoding",
  "plugin-alpaca",
  "plugin-papersim",
  "plugin-robinhood",

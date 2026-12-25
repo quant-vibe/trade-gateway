@@ -20,6 +20,7 @@ use crate::exit_arming::{
     arm_exit_on_fill_event, quarantine_corrupt_file, reconcile_exit_plans_for_plugin,
 };
 use crate::state::GatewayState;
+use base64::Engine as _;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use gateway_core::vault::{atomic_write_0600_file, read_non_symlink_file};
@@ -41,7 +42,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
 use url::Url;
 
@@ -1525,6 +1529,310 @@ pub fn trade_updates_stream_fingerprint(spec: &TradeUpdatesStreamSpec) -> String
     hex::encode(hasher.finalize())
 }
 
+const WS_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PROXY_CONNECT_HEADER_BYTES: usize = 16 * 1024;
+
+fn format_authority_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+fn ip_matches_cidr(ip: IpAddr, cidr_str: &str) -> bool {
+    let Some((net_raw, prefix_raw)) = cidr_str.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix_len) = prefix_raw.trim().parse::<u32>() else {
+        return false;
+    };
+    let Ok(net_ip) = net_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (IpAddr::V4(a), IpAddr::V4(b)) if prefix_len <= 32 => {
+            let mask = if prefix_len == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix_len)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) if prefix_len <= 128 => {
+            let mask = if prefix_len == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix_len)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn split_no_proxy_host_port(raw_entry: &str) -> (&str, Option<u16>) {
+    let entry = raw_entry.trim();
+    if let Some(rest) = entry.strip_prefix('[') {
+        if let Some((h, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (h, port);
+        }
+    }
+    if entry.contains('/') {
+        return (entry, None);
+    }
+    if let Some((h, p)) = entry.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (h, Some(port));
+            }
+        }
+    }
+    (entry, None)
+}
+
+fn host_matches_no_proxy(host: &str, port: u16, no_proxy_csv: &str) -> bool {
+    let target_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if target_host.is_empty() {
+        return false;
+    }
+    let target_ip = target_host.parse::<IpAddr>().ok();
+
+    for raw in no_proxy_csv.split(',') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "*" {
+            return true;
+        }
+        let (pat_raw, pat_port) = split_no_proxy_host_port(trimmed);
+        if let Some(pp) = pat_port {
+            if pp != port {
+                continue;
+            }
+        }
+        if let Some(ip) = target_ip {
+            if pat_raw.contains('/') && ip_matches_cidr(ip, pat_raw) {
+                return true;
+            }
+        }
+        let pat = pat_raw
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        let pat_no_dot = pat
+            .strip_prefix("*.")
+            .unwrap_or(&pat)
+            .trim_start_matches('.');
+        if pat_no_dot.is_empty() {
+            continue;
+        }
+        if target_host == pat_no_dot || target_host.ends_with(&format!(".{pat_no_dot}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_ws_proxy_url_with_env<F>(ws_url: &Url, get_env: F) -> Result<Option<Url>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let host = ws_url
+        .host_str()
+        .ok_or_else(|| "WebSocket URL is missing host".to_string())?;
+    let port = ws_url
+        .port_or_known_default()
+        .ok_or_else(|| "WebSocket URL is missing port".to_string())?;
+
+    let no_proxy = get_env("NO_PROXY")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| get_env("no_proxy").filter(|s| !s.trim().is_empty()));
+    if let Some(np) = no_proxy {
+        if host_matches_no_proxy(host, port, &np) {
+            return Ok(None);
+        }
+    }
+
+    let scheme = ws_url.scheme().to_ascii_lowercase();
+    let proxy_keys: &[&str] = match scheme.as_str() {
+        "wss" | "https" => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+        _ => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+    };
+    let Some(raw_proxy) = proxy_keys
+        .iter()
+        .find_map(|k| get_env(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+    else {
+        return Ok(None);
+    };
+
+    let candidate = if raw_proxy.contains("://") {
+        raw_proxy
+    } else {
+        format!("http://{raw_proxy}")
+    };
+    let parsed = Url::parse(&candidate)
+        .map_err(|e| format!("invalid proxy URL in environment: {e}"))?;
+    let proxy_scheme = parsed.scheme().to_ascii_lowercase();
+    if proxy_scheme != "http" {
+        return Err(format!(
+            "unsupported WebSocket proxy scheme {proxy_scheme:?} (expected http:// HTTP CONNECT proxy)"
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err("WebSocket proxy URL is missing host".to_string());
+    }
+    Ok(Some(parsed))
+}
+
+async fn establish_http_connect_tunnel(
+    proxy_url: &Url,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream, String> {
+    let proxy_host = proxy_url
+        .host_str()
+        .ok_or_else(|| "proxy URL missing host".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
+
+    let mut stream = tokio::time::timeout(
+        WS_PROXY_CONNECT_TIMEOUT,
+        TcpStream::connect((proxy_host, proxy_port)),
+    )
+    .await
+    .map_err(|_| format!("timed out connecting to HTTP proxy {proxy_host}:{proxy_port}"))?
+    .map_err(|e| format!("failed connecting to HTTP proxy {proxy_host}:{proxy_port}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+
+    let authority = format_authority_host_port(target_host, target_port);
+    let mut req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+    );
+    if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        let user = percent_encoding::percent_decode_str(proxy_url.username()).decode_utf8_lossy();
+        let pass = percent_encoding::percent_decode_str(proxy_url.password().unwrap_or(""))
+            .decode_utf8_lossy();
+        let creds = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {creds}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout(WS_PROXY_CONNECT_TIMEOUT, async {
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("HTTP proxy CONNECT write failed: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("HTTP proxy CONNECT flush failed: {e}"))?;
+
+        // Read response headers byte-by-byte until `\r\n\r\n` so zero post-CONNECT TLS/WS
+        // bytes are buffered away before handing `stream` to `tokio_tungstenite`.
+        let mut buf = Vec::with_capacity(256);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream
+                .read(&mut byte)
+                .await
+                .map_err(|e| format!("HTTP proxy CONNECT read failed: {e}"))?;
+            if n == 0 {
+                return Err("HTTP proxy closed connection during CONNECT handshake".to_string());
+            }
+            buf.push(byte[0]);
+            if buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            if buf.len() >= MAX_PROXY_CONNECT_HEADER_BYTES {
+                return Err("HTTP proxy CONNECT response headers exceeded 16 KiB limit".to_string());
+            }
+        }
+
+        let header_text = String::from_utf8_lossy(&buf);
+        let status_line = header_text.lines().next().unwrap_or("").trim();
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok());
+        if !status_code.is_some_and(|c| (200..=299).contains(&c)) {
+            return Err(format!(
+                "HTTP proxy CONNECT to {authority} rejected: {status_line}"
+            ));
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| format!("HTTP proxy CONNECT handshake timed out via {proxy_host}:{proxy_port}"))??;
+
+    Ok(stream)
+}
+
+async fn connect_ws_via_optional_proxy(
+    ws_url: &str,
+    proxy_url: Option<&Url>,
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Option<String>), String> {
+    if let Some(proxy) = proxy_url {
+        let parsed_ws = Url::parse(ws_url).map_err(|e| format!("invalid WebSocket URL: {e}"))?;
+        let target_host = parsed_ws
+            .host_str()
+            .ok_or_else(|| "WebSocket URL missing host".to_string())?;
+        let target_port = parsed_ws
+            .port_or_known_default()
+            .ok_or_else(|| "WebSocket URL missing port".to_string())?;
+        let proxy_label = format!(
+            "{}:{}",
+            proxy.host_str().unwrap_or("proxy"),
+            proxy.port_or_known_default().unwrap_or(8080)
+        );
+        let tunnel = establish_http_connect_tunnel(proxy, target_host, target_port).await?;
+        let (ws, _) = tokio::time::timeout(
+            WS_PROXY_CONNECT_TIMEOUT,
+            tokio_tungstenite::client_async_tls(ws_url, tunnel),
+        )
+        .await
+        .map_err(|_| format!("WebSocket TLS/upgrade handshake timed out via proxy {proxy_label}"))?
+        .map_err(|e| format!("WebSocket handshake via proxy {proxy_label} failed: {e}"))?;
+        Ok((ws, Some(proxy_label)))
+    } else {
+        let (ws, _) = tokio::time::timeout(
+            WS_PROXY_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async(ws_url),
+        )
+        .await
+        .map_err(|_| "direct WebSocket connect timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+        Ok((ws, None))
+    }
+}
+
+async fn connect_ws_with_env_proxy(
+    ws_url: &str,
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Option<String>), String> {
+    let parsed_ws = Url::parse(ws_url).map_err(|e| format!("invalid WebSocket URL: {e}"))?;
+    let proxy = resolve_ws_proxy_url_with_env(&parsed_ws, |k| std::env::var(k).ok())?;
+    connect_ws_via_optional_proxy(ws_url, proxy.as_ref()).await
+}
+
 async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSpec) {
     let TradeUpdatesStreamSpec::Alpaca {
         plugin_id,
@@ -1533,11 +1841,21 @@ async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSp
         api_secret,
     } = spec;
     let mut reconnect_delay = Duration::from_secs(1);
+    let mut consecutive_connect_failures: u64 = 0;
 
     loop {
-        match tokio_tungstenite::connect_async(&ws_url).await {
-            Ok((mut ws, _)) => {
-                info!(plugin_id = %plugin_id, "connected to Alpaca trade_updates WebSocket stream");
+        match connect_ws_with_env_proxy(&ws_url).await {
+            Ok((mut ws, proxy_via)) => {
+                consecutive_connect_failures = 0;
+                if let Some(ref proxy_label) = proxy_via {
+                    info!(
+                        plugin_id = %plugin_id,
+                        proxy = %proxy_label,
+                        "connected to Alpaca trade_updates WebSocket stream via HTTP proxy"
+                    );
+                } else {
+                    info!(plugin_id = %plugin_id, "connected to Alpaca trade_updates WebSocket stream");
+                }
                 reconnect_delay = Duration::from_secs(1);
 
                 let auth_msg = serde_json::json!({
@@ -1631,11 +1949,25 @@ async fn run_alpaca_ws_loop(state: Arc<GatewayState>, spec: TradeUpdatesStreamSp
                 }
             }
             Err(e) => {
-                debug!(
-                    plugin_id = %plugin_id,
-                    error = %state.scrub_error_text(&e.to_string()),
-                    "Alpaca trade_updates WebSocket connect error; backing off (polling fallback active)"
-                );
+                consecutive_connect_failures = consecutive_connect_failures.saturating_add(1);
+                let scrubbed = state.scrub_error_text(&e);
+                if consecutive_connect_failures == 1
+                    || consecutive_connect_failures.is_multiple_of(10)
+                {
+                    warn!(
+                        plugin_id = %plugin_id,
+                        consecutive_failures = consecutive_connect_failures,
+                        error = %scrubbed,
+                        "Alpaca trade_updates WebSocket connect error; backing off (polling fallback active)"
+                    );
+                } else {
+                    debug!(
+                        plugin_id = %plugin_id,
+                        consecutive_failures = consecutive_connect_failures,
+                        error = %scrubbed,
+                        "Alpaca trade_updates WebSocket connect error; backing off (polling fallback active)"
+                    );
+                }
             }
         }
         tokio::time::sleep(reconnect_delay).await;
@@ -1805,5 +2137,238 @@ mod tests {
         assert_eq!(ev.order_status, "filled");
         assert_eq!(ev.order_class, "bracket");
         assert!(ev.has_active_child_legs);
+    }
+
+    #[test]
+    fn ws_proxy_env_resolution_honors_https_http_and_no_proxy_rules() {
+        let wss = Url::parse("wss://paper-api.alpaca.markets/stream").unwrap();
+        let ws_local = Url::parse("ws://10.42.2.10:8788/stream").unwrap();
+        let ws_svc = Url::parse("ws://quantvibe-trader-cb.svc.cluster.local:8789/stream").unwrap();
+
+        let env_map = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        // 1. HTTPS_PROXY used for wss:// when not matched by NO_PROXY
+        let get = env_map(&[
+            ("HTTPS_PROXY", "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888"),
+            ("NO_PROXY", "127.0.0.1,localhost,.svc,.cluster.local,10.42.0.0/16,10.43.0.0/16"),
+        ]);
+        let resolved = resolve_ws_proxy_url_with_env(&wss, &get).unwrap().unwrap();
+        assert_eq!(
+            resolved.as_str(),
+            "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888/"
+        );
+
+        // 2. NO_PROXY CIDR and suffix bypass proxy
+        assert!(resolve_ws_proxy_url_with_env(&ws_local, &get).unwrap().is_none());
+        assert!(resolve_ws_proxy_url_with_env(&ws_svc, &get).unwrap().is_none());
+
+        // 3. NO_PROXY wildcard bypasses all
+        let get_star = env_map(&[
+            ("HTTPS_PROXY", "http://proxy.internal:8888"),
+            ("NO_PROXY", "*"),
+        ]);
+        assert!(resolve_ws_proxy_url_with_env(&wss, &get_star).unwrap().is_none());
+
+        // 4. Bare host:port proxy normalized to http://
+        let get_bare = env_map(&[("https_proxy", "127.0.0.1:8888")]);
+        let bare_url = resolve_ws_proxy_url_with_env(&wss, &get_bare).unwrap().unwrap();
+        assert_eq!(bare_url.host_str(), Some("127.0.0.1"));
+        assert_eq!(bare_url.port(), Some(8888));
+
+        // 5. Unsupported proxy scheme fails cleanly
+        let get_socks = env_map(&[("HTTPS_PROXY", "socks5://127.0.0.1:1080")]);
+        assert!(resolve_ws_proxy_url_with_env(&wss, &get_socks).is_err());
+
+        // 6. No proxy env vars -> direct connection
+        let get_empty = env_map(&[]);
+        assert!(resolve_ws_proxy_url_with_env(&wss, &get_empty).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ws_connects_and_streams_frames_through_http_connect_proxy() {
+        use tokio::net::TcpListener;
+
+        // 1. Start a local loopback WebSocket server
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let first = ws.next().await.unwrap().unwrap();
+            assert!(matches!(first, Message::Text(ref t) if t.contains("hello-via-proxy")));
+            ws.send(Message::Text(r#"{"stream":"trade_updates","ok":true}"#.into()))
+                .await
+                .unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        // 2. Start a local HTTP CONNECT proxy validating target authority and Basic auth
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let expected_auth = format!(
+            "Proxy-Authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("alice:s3cr3t")
+        );
+        let proxy_server = tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                let n = client.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                req_buf.push(b[0]);
+            }
+            let req_text = String::from_utf8(req_buf).unwrap();
+            let first_line = req_text.lines().next().unwrap();
+            let mut parts = first_line.split_whitespace();
+            assert_eq!(parts.next(), Some("CONNECT"));
+            let authority = parts.next().unwrap().to_string();
+            assert!(
+                req_text.contains(&expected_auth),
+                "proxy missing expected Proxy-Authorization header: {req_text}"
+            );
+
+            let mut upstream = TcpStream::connect(&authority).await.unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        let ws_url = format!("ws://{ws_addr}/stream");
+        let proxy_url = Url::parse(&format!("http://alice:s3cr3t@{proxy_addr}")).unwrap();
+        let (mut ws, proxy_label) = connect_ws_via_optional_proxy(&ws_url, Some(&proxy_url))
+            .await
+            .expect("WS connect via HTTP CONNECT proxy must succeed");
+        assert_eq!(proxy_label.as_deref(), Some(proxy_addr.to_string().as_str()));
+
+        ws.send(Message::Text("hello-via-proxy".into()))
+            .await
+            .unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        assert!(matches!(reply, Message::Text(ref t) if t.contains("trade_updates")));
+        let _ = ws.close(None).await;
+        drop(ws);
+
+        ws_server.await.unwrap();
+        proxy_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_http_connect_proxy_non_200_returns_clear_error() {
+        use tokio::net::TcpListener;
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_server = tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                if client.read(&mut b).await.unwrap() == 0 {
+                    break;
+                }
+                req_buf.push(b[0]);
+            }
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let proxy_url = Url::parse(&format!("http://{proxy_addr}")).unwrap();
+        let err = connect_ws_via_optional_proxy("wss://paper-api.alpaca.markets/stream", Some(&proxy_url))
+            .await
+            .unwrap_err();
+        assert!(err.contains("403 Forbidden"), "unexpected error: {err}");
+        proxy_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_wss_initiates_tls_client_hello_with_sni_over_http_connect_proxy() {
+        use tokio::net::TcpListener;
+
+        // Also verify wildcard `*.` NO_PROXY matching.
+        assert!(host_matches_no_proxy(
+            "api.svc.cluster.local",
+            443,
+            "*.svc.cluster.local"
+        ));
+        assert!(!host_matches_no_proxy(
+            "paper-api.alpaca.markets",
+            443,
+            "*.svc.cluster.local"
+        ));
+
+        // Capture the raw bytes sent through the CONNECT tunnel to prove `client_async_tls`
+        // actually performs a rustls TLS handshake with the target SNI (`paper-api.alpaca.markets`)
+        // instead of failing/panicking on missing CryptoProvider or sending plaintext WS.
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            buf.truncate(n);
+            buf
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                let n = client.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                req_buf.push(b[0]);
+            }
+            let req_text = String::from_utf8(req_buf).unwrap();
+            assert!(
+                req_text.starts_with("CONNECT paper-api.alpaca.markets:443 HTTP/1.1\r\n"),
+                "unexpected CONNECT request: {req_text}"
+            );
+            let mut upstream = TcpStream::connect(upstream_addr).await.unwrap();
+            // Exercise RFC 9110 2xx CONNECT acceptance (200) and bidirectional forwarding.
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        let proxy_url = Url::parse(&format!("http://{proxy_addr}")).unwrap();
+        let res = connect_ws_via_optional_proxy(
+            "wss://paper-api.alpaca.markets/stream",
+            Some(&proxy_url),
+        )
+        .await;
+        // Upstream closes immediately after capturing ClientHello -> handshake returns Err, NOT panic.
+        assert!(res.is_err(), "expected TLS handshake EOF from capture listener");
+
+        let captured = upstream_task.await.unwrap();
+        proxy_task.await.unwrap();
+        assert!(
+            captured.len() > 40,
+            "expected TLS ClientHello bytes, got {} bytes",
+            captured.len()
+        );
+        // TLS Handshake record (0x16), legacy version 0x03 0x01..=0x03, HandshakeType::ClientHello (0x01)
+        assert_eq!(captured[0], 0x16, "first byte must be TLS Handshake record");
+        assert_eq!(captured[1], 0x03, "second byte must be TLS major version 3");
+        assert_eq!(captured[5], 0x01, "handshake message must be ClientHello");
+        assert!(
+            captured
+                .windows(b"paper-api.alpaca.markets".len())
+                .any(|w| w == b"paper-api.alpaca.markets"),
+            "TLS ClientHello must carry SNI hostname paper-api.alpaca.markets"
+        );
     }
 }
