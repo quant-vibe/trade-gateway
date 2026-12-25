@@ -28,3 +28,7 @@ EDGE_BROKER_PLUGIN = "alpaca"
 # queue = "quantvibe-trade-audit"
 # max_batch_size = 25
 # max_batch_timeout = 5
+
+[observability.logs]
+enabled = true
+invocation_logs = true
