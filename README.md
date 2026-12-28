@@ -170,6 +170,12 @@ For managed or private cluster hosting (e.g., running your live trading account 
 
 ## Verification & Testing
 
+Run `scripts/check-order-recovery.sh` with the locked dependencies cached. The
+offline benchmark requires all 12 named checks. It covers restart and retry
+safety, cumulative fills, exit ownership, account and market availability,
+and quote timestamps. It measures software behavior only. Keep the full
+workspace tests and any investment performance studies separate.
+
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
