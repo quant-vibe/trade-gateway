@@ -1373,6 +1373,18 @@ fn is_strictly_risk_reducing(
     }
 }
 
+impl PolicyContext {
+    pub fn strictly_reduces_risk(&self, order: &OrderRequest) -> bool {
+        is_strictly_risk_reducing(
+            order,
+            &infer_asset_class(order, self.asset.as_ref()),
+            &self.positions,
+            &self.open_orders,
+            self.exclude_order_id.as_deref(),
+        )
+    }
+}
+
 /// Run the full deterministic pre-trade risk & safety policy engine.
 pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> PolicyDecision {
     let mut verdicts: Vec<PolicyVerdict> = Vec::new();
@@ -1452,13 +1464,7 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
         );
     }
 
-    let risk_reducing = is_strictly_risk_reducing(
-        order,
-        &asset_class,
-        &ctx.positions,
-        &ctx.open_orders,
-        ctx.exclude_order_id.as_deref(),
-    );
+    let risk_reducing = ctx.strictly_reduces_risk(order);
 
     // 4. Kill switch
     if ctx.kill_switch.enabled {
@@ -1557,6 +1563,16 @@ pub fn evaluate_pre_trade_policy(order: &OrderRequest, ctx: &PolicyContext) -> P
 
     // 6. Daily loss circuit breaker, peak-to-trough drawdown cap & daily order count (risk-increasing orders)
     if !risk_reducing {
+        if ctx.config.environment.is_live()
+            && (ctx.config.max_daily_loss.is_positive() || ctx.config.max_drawdown_pct.is_positive())
+            && !ctx.account.last_equity.is_some_and(|v| v.is_positive())
+        {
+            record(
+                "loss_baseline",
+                false,
+                "live loss controls require positive prior equity".to_string(),
+            );
+        }
         if ctx.config.max_daily_loss.is_negative() {
             record(
                 "daily_loss_limit",
