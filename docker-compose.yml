@@ -12,9 +12,7 @@
 
 services:
   trade-gateway:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: "${TRADE_GATEWAY_IMAGE:-docker.io/quantvibe/quantvibe-trade-gateway:sha-74cbb64@sha256:a67eaf0ae78bbab3fcdb4cdab4a179710f45ada3f6af0ce5980c30228409339b}"
     container_name: quantvibe-trade-gateway
     restart: unless-stopped
     read_only: true
