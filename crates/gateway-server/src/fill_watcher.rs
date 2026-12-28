@@ -1184,8 +1184,15 @@ pub async fn poll_plugin_once(
     {
         Ok(o) => o,
         Err(e) => {
-            debug!(plugin_id = %plugin_id, error = %e, "fill watcher list_orders fallback to empty");
-            Vec::new()
+            debug!(plugin_id = %plugin_id, error = %e, "deferring fills until order history recovers");
+            // Freeze the startup boundary once. Later fills must stay unseen for retry.
+            let mut guard = state.seen_fills.lock().await;
+            if !guard.is_plugin_primed(&plugin_id) {
+                guard.prime_plugin(&plugin_id, &[], &fills);
+            }
+            drop(guard);
+            reconcile_exit_plans_for_plugin(state, plugin).await;
+            return Vec::new();
         }
     };
 

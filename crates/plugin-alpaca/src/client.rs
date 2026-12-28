@@ -92,10 +92,8 @@ fn map_alpaca_error(err: AlpacaError, secrets: &[&str]) -> GatewayError {
     }
 }
 
-/// Maximum age gap between a fresher trade and an older top-of-book quote before
-/// the quote's bid/ask is treated as stale and omitted rather than paired with the
-/// fresher trade timestamp.
-const MAX_QUOTE_LAG_BEHIND_TRADE_SECS: i64 = 6 * 3600;
+/// A single timestamp covers both the selected price and any attached book.
+const MAX_BOOK_SKEW: chrono::Duration = chrono::Duration::seconds(30);
 
 fn positive_fixed(v: f64) -> Option<FixedDecimal> {
     FixedDecimal::from_f64_checked(v)
@@ -127,8 +125,6 @@ fn midpoint_price(
     let two = FixedDecimal::from_i64(2).unwrap();
     match (bid_price, ask_price) {
         (Some(b), Some(a)) if a >= b => b.checked_add(a).and_then(|s| s.checked_div(two)).ok(),
-        (Some(b), None) => Some(b),
-        (None, Some(a)) => Some(a),
         _ => None,
     }
 }
@@ -137,9 +133,8 @@ fn map_alpaca_quote(canon: String, q: Quote) -> Option<LiveQuote> {
     let bid_price = positive_fixed(q.bid_price);
     let ask_price = positive_fixed(q.ask_price);
     let timestamp_utc = Some(q.timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true));
-    if bid_price.is_none() && ask_price.is_none() {
-        return None;
-    }
+    // A crossed book must reach the execution veto without becoming a midpoint.
+    bid_price.zip(ask_price)?;
     let last_price = midpoint_price(bid_price, ask_price);
     Some(LiveQuote {
         symbol: canon,
@@ -153,30 +148,9 @@ fn map_alpaca_quote(canon: String, q: Quote) -> Option<LiveQuote> {
 fn map_alpaca_snapshot(canon: String, snap: Snapshot) -> Option<LiveQuote> {
     let quote_ts = snap.latest_quote.as_ref().map(|q| q.timestamp);
     let trade_ts = snap.latest_trade.as_ref().map(|t| t.timestamp);
-    let bar_ts = snap
-        .minute_bar
-        .as_ref()
-        .map(|b| b.timestamp)
-        .or_else(|| snap.daily_bar.as_ref().map(|b| b.timestamp));
-
-    let quote_is_stale_vs_trade = match (quote_ts, trade_ts) {
-        (Some(qt), Some(tt)) => (tt - qt).num_seconds() > MAX_QUOTE_LAG_BEHIND_TRADE_SECS,
-        _ => false,
-    };
-
-    let (bid_price, ask_price) = if quote_is_stale_vs_trade {
-        (None, None)
-    } else {
-        (
-            snap.latest_quote
-                .as_ref()
-                .and_then(|q| positive_fixed(q.bid_price)),
-            snap.latest_quote
-                .as_ref()
-                .and_then(|q| positive_fixed(q.ask_price)),
-        )
-    };
-
+    let bid = snap.latest_quote.as_ref().and_then(|q| positive_fixed(q.bid_price));
+    let ask = snap.latest_quote.as_ref().and_then(|q| positive_fixed(q.ask_price));
+    let midpoint = midpoint_price(bid, ask);
     let trade_price = snap
         .latest_trade
         .as_ref()
@@ -190,25 +164,32 @@ fn map_alpaca_snapshot(canon: String, snap: Snapshot) -> Option<LiveQuote> {
         .as_ref()
         .and_then(|b| positive_fixed(b.close));
 
-    let last_price = trade_price
-        .or(minute_close)
-        .or_else(|| midpoint_price(bid_price, ask_price))
-        .or(daily_close);
-
-    if bid_price.is_none() && ask_price.is_none() && last_price.is_none() {
-        return None;
-    }
-
-    let effective_quote_ts = if quote_is_stale_vs_trade {
-        None
+    // Keep each candidate price paired with its own observation time. A newer bar or
+    // an unusable quote cannot refresh an older trade. Prefer the trade on ties.
+    let trade = trade_price.zip(trade_ts);
+    let newest = [
+        daily_close.zip(snap.daily_bar.as_ref().map(|b| b.timestamp)),
+        minute_close.zip(snap.minute_bar.as_ref().map(|b| b.timestamp)),
+        midpoint.zip(quote_ts),
+        trade,
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|(_, time)| *time)?;
+    // Preserve a recent execution as the fallback when the spread is wide.
+    let priced = trade
+        .filter(|(_, t)| newest.1 - *t <= MAX_BOOK_SKEW)
+        .unwrap_or(newest);
+    let last_price = Some(priced.0);
+    let timestamp_utc = Some(priced.1.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+    // Preserve a timely crossed book so consumers can explicitly reject it.
+    let (bid_price, ask_price) = if bid.is_some() && ask.is_some()
+        && quote_ts.is_some_and(|q| (priced.1 - q).abs() <= MAX_BOOK_SKEW)
+    {
+        (bid, ask)
     } else {
-        quote_ts
+        (None, None)
     };
-    let latest_ts = [effective_quote_ts, trade_ts, bar_ts]
-        .into_iter()
-        .flatten()
-        .max();
-    let timestamp_utc = latest_ts.map(|ts| ts.to_rfc3339_opts(SecondsFormat::AutoSi, true));
 
     Some(LiveQuote {
         symbol: canon,
@@ -504,6 +485,9 @@ impl BrokerPlugin for AlpacaPlugin {
                         chunk_quotes.insert(sym, bq);
                     }
                 }
+            }
+            if chunk_quotes.is_empty() {
+                return Err(GatewayError::Unavailable("no usable prices from snapshot or quote reads".into()));
             }
             merged.extend(chunk_quotes);
         }
