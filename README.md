@@ -168,10 +168,19 @@ For managed or private cluster hosting (e.g., running your live trading account 
 
 ---
 
+## Quote freshness
+
+For equities, the Alpaca plugin retries missing snapshots and observations
+older than five minutes against the latest quotes endpoint on the same feed.
+A newer valid observation replaces the whole quote. If the provider has no
+new data, a reference price can still carry an earlier session timestamp.
+Always check the event time and spread before placing an order. A successful
+response alone does not establish that a price is executable.
+
 ## Verification & Testing
 
 Run `scripts/check-order-recovery.sh` with the locked dependencies cached. The
-offline benchmark requires all 12 named checks. It covers restart and retry
+offline benchmark requires all 13 named checks. It covers restart and retry
 safety, cumulative fills, exit ownership, account and market availability,
 and quote timestamps. It measures software behavior only. Keep the full
 workspace tests and any investment performance studies separate.

@@ -1197,27 +1197,37 @@ fn quantvibe_agent_wire_compatibility_proto_tags_round_trip() {
 
 #[tokio::test]
 async fn get_latest_quotes_alpaca_binary_protobuf_and_json_e2e() {
+    let fresh = Utc::now() - chrono::Duration::seconds(10);
+    let stamp = fresh.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
     let mock_alpaca = Router::new().route(
         "/v2/stocks/quotes/latest",
-        get(|Query(params): Query<HashMap<String, String>>| async move {
-            let syms = params.get("symbols").cloned().unwrap_or_default();
-            assert!(syms.contains("BRK.B"), "expected BRK.B wire symbol, got {syms}");
-            assert!(syms.contains("NVDA"), "expected NVDA wire symbol, got {syms}");
-            Json(json!({
-                "quotes": {
-                    "BRK.B": {
-                        "bp": 510.20,
-                        "ap": 510.40,
-                        "t": "2026-12-07T09:10:00Z"
-                    },
-                    "NVDA": {
-                        "bp": 141.50,
-                        "ap": 141.60,
-                        "t": "2026-12-07T09:10:05Z"
+        get(
+            move |Query(params): Query<HashMap<String, String>>| async move {
+                let syms = params.get("symbols").cloned().unwrap_or_default();
+                assert!(
+                    syms.contains("BRK.B"),
+                    "expected BRK.B wire symbol, got {syms}"
+                );
+                assert!(
+                    syms.contains("NVDA"),
+                    "expected NVDA wire symbol, got {syms}"
+                );
+                Json(json!({
+                    "quotes": {
+                        "BRK.B": {
+                            "bp": 510.20,
+                            "ap": 510.40,
+                            "t": fresh
+                        },
+                        "NVDA": {
+                            "bp": 141.50,
+                            "ap": 141.60,
+                            "t": "2026-12-07T09:10:05Z"
+                        }
                     }
-                }
-            }))
-        }),
+                }))
+            },
+        ),
     );
     let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_base = format!("http://{}", mock_listener.local_addr().unwrap());
@@ -1283,7 +1293,7 @@ async fn get_latest_quotes_alpaca_binary_protobuf_and_json_e2e() {
         .iter()
         .find(|q| q.symbol == "BRK-B")
         .expect("canonical BRK-B quote");
-    assert_eq!(brk.timestamp_utc, "2026-12-07T09:10:00Z");
+    assert_eq!(brk.timestamp_utc, stamp);
     assert_eq!(
         FixedDecimal::try_from(brk.bid_price.unwrap())
             .unwrap()
@@ -1306,100 +1316,147 @@ async fn get_latest_quotes_alpaca_binary_protobuf_and_json_e2e() {
         .unwrap();
     assert_eq!(json_resp.status(), 200);
     let payload: Value = json_resp.json().await.unwrap();
-    assert_eq!(payload["quotes"]["BRK-B"]["timestamp_utc"], "2026-12-07T09:10:00Z");
-    assert_eq!(payload["quotes"]["NVDA"]["timestamp_utc"], "2026-12-07T09:10:05Z");
+    assert_eq!(payload["quotes"]["BRK-B"]["timestamp_utc"], stamp);
+    assert!(payload["quotes"]["NVDA"]["bid_price"].is_null());
+    assert!(payload["quotes"]["NVDA"]["ask_price"].is_null());
+    assert_eq!(payload["quotes"]["NVDA"]["last_price"], "141.55");
+    assert_eq!(
+        payload["quotes"]["NVDA"]["timestamp_utc"],
+        "2026-12-07T09:10:05Z"
+    );
 }
 
 #[tokio::test]
 async fn get_latest_quotes_prefers_alpaca_snapshot_trade_price_and_guards_stale_book_e2e() {
+    let observed = Utc::now() - chrono::Duration::seconds(10);
+    let at = move |offset| {
+        (observed + chrono::Duration::seconds(offset))
+            .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    };
     let alpaca_upstream = Router::new()
         .route(
             "/v2/stocks/snapshots",
-            get(|Query(params): Query<HashMap<String, String>>| async move {
-                let syms = params.get("symbols").cloned().unwrap_or_default();
-                if syms == "BRK.B" {
-                    return Json(json!({"BRK.B": {
-                        "latestTrade":{"t":"2026-12-17T16:45:02Z","p":510.20,"s":100},
-                        "latestQuote":{"t":"2026-12-17T16:45:02Z","bp":510.40,"ap":510.20}
-                    }}));
-                }
-                if syms == "SPY" {
-                    return Json(json!({"SPY": {
-                        "latestTrade":{"t":"2026-12-17T16:45:00Z","p":305.28,"s":100},
-                        "latestQuote":{"t":"2026-12-17T16:45:05Z","bp":288.01,"ap":308.95}
-                    }}));
-                }
-                if syms == "BIPC" {
-                    return Json(json!({"BIPC": {
-                        "latestTrade":{"t":"2026-12-17T16:40:00Z","p":49.10,"s":50},
-                        "latestQuote":{"t":"2026-12-17T14:40:00Z","bp":41.00,"ap":41.01}
-                    }}));
-                }
-                if syms == "JBL,BIPC" || syms == "BIPC,JBL" {
-                    return Json(json!({"JBL": {
-                        "latestTrade":{"t":"2026-12-17T16:45:05Z","p":305.28,"s":100},
-                        "latestQuote":{"t":"2026-12-17T16:45:06Z","bp":0,"ap":308.95}
-                    }, "BIPC": {
-                        "latestTrade":{"t":"2026-12-17T16:40:00Z","p":49.10,"s":50},
-                        "latestQuote":{"t":"2026-12-17T16:40:01Z","bp":41.00,"ap":0}
-                    }}));
-                }
-                if syms == "JBL" {
-                    return Json(json!({"JBL": {
-                        "latestTrade":{"t":"2026-11-20T20:55:00Z","p":305.28,"s":100},
-                        "latestQuote":{"t":"2026-12-17T16:45:00Z","bp":288.01,"ap":308.95}
-                    }}));
-                }
-                assert!(syms.contains("JBL"), "expected JBL in snapshots query, got {syms}");
-                assert!(syms.contains("BIPC"), "expected BIPC in snapshots query, got {syms}");
-                Json(json!({
-                    "JBL": {
-                        "latestTrade": {
-                            "t": "2026-12-17T16:45:05Z",
-                            "p": 305.28,
-                            "s": 100
-                        },
-                        "latestQuote": {
-                            "t": "2026-12-17T16:45:00Z",
-                            "bp": 288.01,
-                            "ap": 308.95
-                        }
-                    },
-                    "BIPC": {
-                        "latestTrade": {
-                            "t": "2026-12-17T16:40:00Z",
-                            "p": 49.10,
-                            "s": 50
-                        },
-                        "latestQuote": {
-                            "t": "2026-11-20T20:55:00Z",
-                            "bp": 41.00,
-                            "ap": 55.00
-                        }
+            get(
+                move |Query(params): Query<HashMap<String, String>>| async move {
+                    let syms = params.get("symbols").cloned().unwrap_or_default();
+                    if syms == "BIPC,BRK.B" {
+                        return Json(json!({"BRK.B": {
+                            "latestTrade":{"t":at(-280),"p":510.20,"s":100},
+                            "latestQuote":{"t":at(-305),"bp":510.40,"ap":510.20}
+                        }, "BIPC": {
+                            "latestTrade":{"t":at(-280),"p":49.10,"s":50},
+                            "latestQuote":{"t":at(-305),"bp":55.00,"ap":41.00}
+                        }}));
                     }
-                }))
-            }),
+                    if syms == "BRK.B,BIPC" {
+                        return Json(json!({"BRK.B": {
+                            "latestTrade":{"t":at(-301),"p":510.20,"s":100},
+                            "latestQuote":{"t":at(600),"bp":510.40,"ap":510.20}
+                        }, "BIPC": {
+                            "latestTrade":{"t":at(-1160),"p":49.10,"s":50},
+                            "latestQuote":{"t":at(-1160),"bp":55.00,"ap":41.00}
+                        }}));
+                    }
+                    if syms == "BRK.B" {
+                        return Json(json!({"BRK.B": {
+                            "latestTrade":{"t":at(2),"p":510.20,"s":100},
+                            "latestQuote":{"t":at(2),"bp":510.40,"ap":510.20}
+                        }}));
+                    }
+                    if syms == "SPY" {
+                        return Json(json!({"SPY": {
+                            "latestTrade":{"t":at(0),"p":305.28,"s":100},
+                            "latestQuote":{"t":at(5),"bp":288.01,"ap":308.95}
+                        }}));
+                    }
+                    if syms == "BIPC" {
+                        return Json(json!({"BIPC": {
+                            "latestTrade":{"t":"2026-12-17T16:40:00Z","p":49.10,"s":50},
+                            "latestQuote":{"t":"2026-12-17T14:40:00Z","bp":41.00,"ap":41.01}
+                        }}));
+                    }
+                    if syms == "JBL,BIPC" || syms == "BIPC,JBL" {
+                        return Json(json!({"JBL": {
+                            "latestTrade":{"t":at(5),"p":305.28,"s":100},
+                            "latestQuote":{"t":at(6),"bp":0,"ap":308.95}
+                        }, "BIPC": {
+                            "latestTrade":{"t":"2026-12-17T16:40:00Z","p":49.10,"s":50},
+                            "latestQuote":{"t":"2026-12-17T16:40:01Z","bp":41.00,"ap":0}
+                        }}));
+                    }
+                    if syms == "JBL" {
+                        return Json(json!({"JBL": {
+                            "latestTrade":{"t":"2026-11-20T20:55:00Z","p":305.28,"s":100},
+                            "latestQuote":{"t":at(0),"bp":288.01,"ap":308.95}
+                        }}));
+                    }
+                    assert!(
+                        syms.contains("JBL"),
+                        "expected JBL in snapshots query, got {syms}"
+                    );
+                    assert!(
+                        syms.contains("BIPC"),
+                        "expected BIPC in snapshots query, got {syms}"
+                    );
+                    Json(json!({
+                        "JBL": {
+                            "latestTrade": {
+                                "t": at(5),
+                                "p": 305.28,
+                                "s": 100
+                            },
+                            "latestQuote": {
+                                "t": at(0),
+                                "bp": 288.01,
+                                "ap": 308.95
+                            }
+                        },
+                        "BIPC": {
+                            "latestTrade": {
+                                "t": "2026-12-17T16:40:00Z",
+                                "p": 49.10,
+                                "s": 50
+                            },
+                            "latestQuote": {
+                                "t": "2026-11-20T20:55:00Z",
+                                "bp": 41.00,
+                                "ap": 55.00
+                            }
+                        }
+                    }))
+                },
+            ),
         )
         .route(
             "/v2/stocks/quotes/latest",
-            get(|Query(params): Query<HashMap<String, String>>| async move {
-                let syms = params.get("symbols").cloned().unwrap_or_default();
-                assert_eq!(syms, "BRK.B", "only snapshot-missing symbol should fall back");
-                Json(json!({
-                    "quotes": {
-                        "BRK.B": {
-                            "bp": 510.20,
-                            "ap": 510.40,
-                            "t": "2026-12-17T16:45:02Z"
-                        }
+            get(
+                move |Query(params): Query<HashMap<String, String>>| async move {
+                    let syms = params.get("symbols").cloned().unwrap_or_default();
+                    if syms == "BIPC" {
+                        return Json(json!({"quotes": {}}));
                     }
-                }))
-            }),
+                    assert!(
+                        matches!(syms.as_str(), "BIPC,BRK.B" | "BRK.B,BIPC"),
+                        "refresh only stale or missing symbols, got {syms}"
+                    );
+                    Json(json!({
+                        "quotes": {
+                            "BRK.B": {
+                                "bp": 510.20,
+                                "ap": 510.40,
+                                "t": at(2)
+                            }
+                        }
+                    }))
+                },
+            ),
         );
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
     tokio::spawn(async move {
-        axum::serve(upstream_listener, alpaca_upstream).await.unwrap();
+        axum::serve(upstream_listener, alpaca_upstream)
+            .await
+            .unwrap();
     });
 
     let dir = tempdir().unwrap();
@@ -1445,38 +1502,108 @@ async fn get_latest_quotes_prefers_alpaca_snapshot_trade_price_and_guards_stale_
     assert_eq!(payload["quotes"]["JBL"]["last_price"], "305.28");
     assert_eq!(payload["quotes"]["JBL"]["bid_price"], "288.01");
     assert_eq!(payload["quotes"]["JBL"]["ask_price"], "308.95");
-    assert_eq!(payload["quotes"]["JBL"]["timestamp_utc"], "2026-12-17T16:45:05Z");
+    assert_eq!(payload["quotes"]["JBL"]["timestamp_utc"], at(0));
 
     // BIPC: 27-day-old bid/ask is omitted instead of being stamped with today's trade timestamp.
     assert_eq!(payload["quotes"]["BIPC"]["last_price"], "49.1");
     assert!(payload["quotes"]["BIPC"]["bid_price"].is_null());
     assert!(payload["quotes"]["BIPC"]["ask_price"].is_null());
-    assert_eq!(payload["quotes"]["BIPC"]["timestamp_utc"], "2026-12-17T16:40:00Z");
+    assert_eq!(
+        payload["quotes"]["BIPC"]["timestamp_utc"],
+        "2026-12-17T16:40:00Z"
+    );
 
     // BRK-B: absent from snapshots response, cleanly falls back to /v2/stocks/quotes/latest.
     assert_eq!(payload["quotes"]["BRK-B"]["last_price"], "510.3");
     assert_eq!(payload["quotes"]["BRK-B"]["bid_price"], "510.2");
     assert_eq!(payload["quotes"]["BRK-B"]["ask_price"], "510.4");
-    let quote = http.get(format!("{base}/v1/quotes/latest?symbols=JBL"))
+    let quote = http
+        .get(format!("{base}/v1/quotes/latest?symbols=JBL"))
         .header("Authorization", "Bearer snapshot-quotes-token-987654321")
-        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
     assert_eq!(quote["quotes"]["JBL"]["last_price"], "298.48");
-    assert_eq!(quote["quotes"]["JBL"]["timestamp_utc"], "2026-12-17T16:45:00Z");
-    let crossed = http.get(format!("{base}/v1/quotes/latest?symbols=BRK-B"))
+    assert_eq!(quote["quotes"]["JBL"]["timestamp_utc"], at(0));
+    let refreshed = http
+        .get(format!("{base}/v1/quotes/latest?symbols=BRK-B,BIPC"))
         .header("Authorization", "Bearer snapshot-quotes-token-987654321")
-        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(refreshed["quotes"]["BRK-B"]["timestamp_utc"], at(2));
+    assert_eq!(refreshed["quotes"]["BRK-B"]["last_price"], "510.3");
+    assert_eq!(refreshed["quotes"]["BRK-B"]["bid_price"], "510.2");
+    assert_eq!(refreshed["quotes"]["BRK-B"]["ask_price"], "510.4");
+    // A 900s book can be 1170s old after two slow reads with retries.
+    assert_eq!(refreshed["quotes"]["BIPC"]["timestamp_utc"], at(-1160));
+    assert_eq!(refreshed["quotes"]["BIPC"]["bid_price"], "55");
+    assert_eq!(refreshed["quotes"]["BIPC"]["ask_price"], "41");
+    let skewed = http
+        .get(format!("{base}/v1/quotes/latest?symbols=BIPC,BRK-B"))
+        .header("Authorization", "Bearer snapshot-quotes-token-987654321")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(skewed["quotes"]["BRK-B"]["timestamp_utc"], at(2));
+    // Retain the veto on a crossed book when no replacement is available.
+    assert_eq!(skewed["quotes"]["BIPC"]["timestamp_utc"], at(-305));
+    assert_eq!(skewed["quotes"]["BIPC"]["bid_price"], "55");
+    assert_eq!(skewed["quotes"]["BIPC"]["ask_price"], "41");
+    let crossed = http
+        .get(format!("{base}/v1/quotes/latest?symbols=BRK-B"))
+        .header("Authorization", "Bearer snapshot-quotes-token-987654321")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
     assert_eq!(crossed["quotes"]["BRK-B"]["bid_price"], "510.4");
     assert_eq!(crossed["quotes"]["BRK-B"]["ask_price"], "510.2");
     assert_eq!(crossed["quotes"]["BRK-B"]["last_price"], "510.2");
-    let near = http.get(format!("{base}/v1/quotes/latest?symbols=SPY"))
+    let near = http
+        .get(format!("{base}/v1/quotes/latest?symbols=SPY"))
         .header("Authorization", "Bearer snapshot-quotes-token-987654321")
-        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
     assert_eq!(near["quotes"]["SPY"]["last_price"], "305.28");
-    assert_eq!(near["quotes"]["SPY"]["timestamp_utc"], "2026-12-17T16:45:00Z");
+    assert_eq!(near["quotes"]["SPY"]["timestamp_utc"], at(0));
     for symbols in ["BIPC", "JBL,BIPC"] {
-        let payload = http.get(format!("{base}/v1/quotes/latest?symbols={symbols}"))
+        let payload = http
+            .get(format!("{base}/v1/quotes/latest?symbols={symbols}"))
             .header("Authorization", "Bearer snapshot-quotes-token-987654321")
-            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
         let b = &payload["quotes"]["BIPC"];
         assert_eq!(b["last_price"], "49.1");
         assert_eq!(b["timestamp_utc"], "2026-12-17T16:40:00Z");
@@ -1484,7 +1611,7 @@ async fn get_latest_quotes_prefers_alpaca_snapshot_trade_price_and_guards_stale_
         if symbols.contains("JBL") {
             let j = &payload["quotes"]["JBL"];
             assert_eq!(j["last_price"], "305.28");
-            assert_eq!(j["timestamp_utc"], "2026-12-17T16:45:05Z");
+            assert_eq!(j["timestamp_utc"], at(5));
             assert!(j["bid_price"].is_null() && j["ask_price"].is_null());
         }
     }

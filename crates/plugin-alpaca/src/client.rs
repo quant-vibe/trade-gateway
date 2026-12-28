@@ -95,6 +95,39 @@ fn map_alpaca_error(err: AlpacaError, secrets: &[&str]) -> GatewayError {
 /// A single timestamp covers both the selected price and any attached book.
 const MAX_BOOK_SKEW: chrono::Duration = chrono::Duration::seconds(30);
 
+// Some live clients sample time before both daily stats and quote reads.
+// Each GET can take four 30s attempts with three 5s backoffs. Retain
+// spread evidence through both budgets plus clock and processing margin.
+// Price validity and the five-minute refresh horizon remain unchanged.
+const READ_BUDGET_SECS: i64 = 4 * 30 + 3 * 5;
+const BOOK_RETENTION_SECS: i64 = 900 + 2 * READ_BUDGET_SECS + 30;
+const BOOK_MAX_AGE: chrono::Duration = chrono::Duration::seconds(300);
+
+fn current_mark(q: &LiveQuote, now: DateTime<Utc>) -> bool {
+    parse_quote_ts(q.timestamp_utc.as_deref()).is_some_and(|t| t <= now && now - t <= BOOK_MAX_AGE)
+}
+
+fn insert_newer_quote(
+    out: &mut BTreeMap<String, LiveQuote>,
+    candidate: LiveQuote,
+    now: DateTime<Utc>,
+) {
+    let Some(at) = parse_quote_ts(candidate.timestamp_utc.as_deref()) else {
+        return;
+    };
+    if at > now
+        || out.get(&candidate.symbol).is_some_and(|old| {
+            !is_newer_quote_timestamp(
+                candidate.timestamp_utc.as_deref(),
+                old.timestamp_utc.as_deref(),
+            )
+        })
+    {
+        return;
+    }
+    out.insert(candidate.symbol.clone(), candidate);
+}
+
 fn positive_fixed(v: f64) -> Option<FixedDecimal> {
     FixedDecimal::from_f64_checked(v)
         .ok()
@@ -146,7 +179,12 @@ fn map_alpaca_quote(canon: String, q: Quote) -> Option<LiveQuote> {
 }
 
 fn map_alpaca_snapshot(canon: String, snap: Snapshot) -> Option<LiveQuote> {
-    let quote_ts = snap.latest_quote.as_ref().map(|q| q.timestamp);
+    let now = Utc::now();
+    let quote_ts = snap
+        .latest_quote
+        .as_ref()
+        .map(|q| q.timestamp)
+        .filter(|t| *t <= now);
     let trade_ts = snap.latest_trade.as_ref().map(|t| t.timestamp);
     let bid = snap.latest_quote.as_ref().and_then(|q| positive_fixed(q.bid_price));
     let ask = snap.latest_quote.as_ref().and_then(|q| positive_fixed(q.ask_price));
@@ -166,7 +204,7 @@ fn map_alpaca_snapshot(canon: String, snap: Snapshot) -> Option<LiveQuote> {
 
     // Keep each candidate price paired with its own observation time. A newer bar or
     // an unusable quote cannot refresh an older trade. Prefer the trade on ties.
-    let trade = trade_price.zip(trade_ts);
+    let trade = trade_price.zip(trade_ts).filter(|(_, t)| *t <= now);
     let newest = [
         daily_close.zip(snap.daily_bar.as_ref().map(|b| b.timestamp)),
         minute_close.zip(snap.minute_bar.as_ref().map(|b| b.timestamp)),
@@ -175,13 +213,14 @@ fn map_alpaca_snapshot(canon: String, snap: Snapshot) -> Option<LiveQuote> {
     ]
     .into_iter()
     .flatten()
+    .filter(|(_, time)| *time <= now)
     .max_by_key(|(_, time)| *time)?;
     // Preserve a recent execution as the fallback when the spread is wide.
     let priced = trade
-        .filter(|(_, t)| newest.1 - *t <= MAX_BOOK_SKEW)
+        .filter(|(_, t)| newest.1 - *t <= MAX_BOOK_SKEW && now - *t <= BOOK_MAX_AGE)
         .unwrap_or(newest);
     let last_price = Some(priced.0);
-    let timestamp_utc = Some(priced.1.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+
     // Preserve a timely crossed book so consumers can explicitly reject it.
     let (bid_price, ask_price) = if bid.is_some() && ask.is_some()
         && quote_ts.is_some_and(|q| (priced.1 - q).abs() <= MAX_BOOK_SKEW)
@@ -191,12 +230,18 @@ fn map_alpaca_snapshot(canon: String, snap: Snapshot) -> Option<LiveQuote> {
         (None, None)
     };
 
+    // A combined quote must never appear newer than its oldest component.
+    let at = if bid_price.is_some() {
+        quote_ts.map_or(priced.1, |t| t.min(priced.1))
+    } else {
+        priced.1
+    };
     Some(LiveQuote {
         symbol: canon,
         bid_price,
         ask_price,
         last_price,
-        timestamp_utc,
+        timestamp_utc: Some(at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
     })
 }
 
@@ -259,28 +304,29 @@ impl AlpacaPlugin {
         if let Ok(snapshots) = self.client.get_stock_snapshots(&refs, feed).await {
             for (sym, snap) in snapshots {
                 let canon = canonicalize_symbol(&sym);
-                if canon.is_empty() {
+                if !symbols.contains(&canon) {
                     continue;
                 }
-                if let Some(live) = map_alpaca_snapshot(canon.clone(), snap) {
-                    out.insert(canon, live);
+                if let Some(live) = map_alpaca_snapshot(canon, snap) {
+                    insert_newer_quote(&mut out, live, Utc::now());
                 }
             }
         }
-        let missing: Vec<&str> = symbols
+        let now = Utc::now();
+        let pending: Vec<&str> = symbols
             .iter()
-            .filter(|s| !out.contains_key(s.as_str()))
+            .filter(|s| out.get(s.as_str()).is_none_or(|q| !current_mark(q, now)))
             .map(String::as_str)
             .collect();
-        if !missing.is_empty() {
-            if let Ok(quotes) = self.client.get_stock_latest_quotes(&missing, feed).await {
+        if !pending.is_empty() {
+            if let Ok(quotes) = self.client.get_stock_latest_quotes(&pending, feed).await {
                 for (sym, q) in quotes {
                     let canon = canonicalize_symbol(&sym);
-                    if canon.is_empty() {
+                    if !pending.contains(&canon.as_str()) {
                         continue;
                     }
-                    if let Some(live) = map_alpaca_quote(canon.clone(), q) {
-                        out.entry(canon).or_insert(live);
+                    if let Some(live) = map_alpaca_quote(canon, q) {
+                        insert_newer_quote(&mut out, live, Utc::now());
                     }
                 }
             }
@@ -490,6 +536,15 @@ impl BrokerPlugin for AlpacaPlugin {
                 return Err(GatewayError::Unavailable("no usable prices from snapshot or quote reads".into()));
             }
             merged.extend(chunk_quotes);
+        }
+        let now = Utc::now();
+        for quote in merged.values_mut() {
+            if parse_quote_ts(quote.timestamp_utc.as_deref())
+                .is_none_or(|at| (now - at).num_seconds() > BOOK_RETENTION_SECS)
+            {
+                quote.bid_price = None;
+                quote.ask_price = None;
+            }
         }
         Ok(merged.into_values().collect())
     }
