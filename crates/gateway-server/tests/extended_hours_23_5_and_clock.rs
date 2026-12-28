@@ -533,6 +533,7 @@ async fn spawn_alpaca_overnight_mock() -> (String, Arc<Mutex<AlpacaOvernightMock
             get(|| async { Json(json!([])) }).post(
                 |State(mock): State<Arc<Mutex<AlpacaOvernightMock>>>, Json(body): Json<Value>| async move {
                     mock.lock().await.submitted_orders.push(body.clone());
+                    let ambiguous = matches!(body["client_order_id"].as_str(), Some("delayed-ack" | "approval-ack"));
                     Json(json!({
                         "id": "alpaca-ovn-1",
                         "client_order_id": body["client_order_id"],
@@ -542,10 +543,10 @@ async fn spawn_alpaca_overnight_mock() -> (String, Arc<Mutex<AlpacaOvernightMock
                         "type": body["type"],
                         "time_in_force": body["time_in_force"],
                         "qty": body["qty"],
-                        "filled_qty": "0",
+                        "filled_qty": if ambiguous { None } else { Some("0") },
                         "limit_price": body["limit_price"],
                         "extended_hours": body["extended_hours"],
-                        "status": "accepted"
+                        "status": if ambiguous { "canceled" } else { "accepted" }
                     }))
                 },
             ),
@@ -578,18 +579,18 @@ async fn alpaca_clock_merge_and_overnight_asset_gate_e2e() {
     let alpaca = Arc::new(AlpacaPlugin::new(alpaca_cfg).unwrap());
 
     let registry = PluginRegistry::new("alpaca");
-    registry.register(alpaca).unwrap();
+    registry.register(alpaca.clone()).unwrap();
 
     let mut cfg = GatewayServerConfig::test_paper(dir.path().to_path_buf());
     cfg.enforce_market_hours = true;
     // Explicit opt-out so this test exercises Alpaca overnight extended-hours equity entries.
     cfg.risk_policy.require_bracket_on_entry = false;
-    let state = GatewayState::new(cfg, registry).unwrap();
+    let state = GatewayState::new(cfg.clone(), registry).unwrap();
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
+    let serving = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
 
@@ -663,6 +664,58 @@ async fn alpaca_clock_merge_and_overnight_asset_gate_e2e() {
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0]["symbol"], "BRK.B");
     assert_eq!(submitted[0]["extended_hours"], true);
+
+    let request = json!({
+        "symbol":"SPY", "side":"buy", "order_type":"limit", "time_in_force":"day",
+        "qty":"1", "limit_price":"455.00", "extended_hours":true, "client_order_id":"delayed-ack"
+    });
+    let result = http.post(format!("{base}/v1/orders")).json(&request).send().await.unwrap();
+    assert_eq!(result.status(), 502);
+    let lookup = http.get(format!("{base}/v1/orders/by-client-id/delayed-ack")).send().await.unwrap();
+    assert_eq!(lookup.status(), 503);
+    let mut ticket = request.clone();
+    ticket["client_order_id"] = "approval-ack".into();
+    ticket["take_profit"] = json!({"limit_price":"475"});
+    let pending = state.enqueue_pending_approval("alpaca", "SPY".into(), None,
+        "operator review".into(), serde_json::from_value(ticket).unwrap()).unwrap();
+    let approval = format!("{base}/v1/approvals/{}", pending.approval_id);
+    assert_eq!(http.post(format!("{approval}/approve")).send().await.unwrap().status(), 502);
+    assert_eq!(http.post(format!("{approval}/reject")).send().await.unwrap().status(), 503);
+    let mut plan = state.exit_plans.lock().await.list_all().into_iter()
+        .find(|p| p.entry_client_order_id == "approval-ack").unwrap();
+    plan.created_at_utc = "2020-01-01T12:00:00Z".into();
+    let id = plan.plan_id.clone();
+    state.exit_plans.lock().await.upsert(plan).unwrap();
+    let plugin = state.registry.resolve(Some("alpaca")).unwrap();
+    gateway_server::exit_arming::arm_or_upsize_exit_for_plan(&state, &plugin, &id, None).await;
+    assert!(!state.exit_plans.lock().await.get(&id).unwrap().status.is_terminal());
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    let registry = PluginRegistry::new("alpaca");
+    registry.register(alpaca).unwrap();
+    let restarted = GatewayState::new(cfg, registry).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let after = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_router(restarted)).await.unwrap();
+    });
+    let lookup = http.get(format!("{after}/v1/orders/by-client-id/delayed-ack")).send().await.unwrap();
+    assert_eq!(lookup.status(), 503);
+    let mut acknowledged = request.clone();
+    acknowledged["client_order_id"] = "alp-brk-ovn-1".into();
+    acknowledged["symbol"] = "BRK-B".into();
+    acknowledged["qty"] = "3".into();
+    assert_eq!(http.post(format!("{after}/v1/orders")).json(&acknowledged).send().await.unwrap().status(), 503);
+    assert_eq!(alpaca_mock.lock().await.submitted_orders.iter()
+        .filter(|order| order["client_order_id"] == "alp-brk-ovn-1").count(), 1);
+    let resend = || http.post(format!("{after}/v1/orders")).json(&request).send();
+    let (first, second) = tokio::join!(resend(), resend());
+    assert_eq!(first.unwrap().status(), 503);
+    assert_eq!(second.unwrap().status(), 503);
+    assert_eq!(alpaca_mock.lock().await.submitted_orders.iter()
+        .filter(|order| order["client_order_id"] == "delayed-ack").count(), 1);
+    server.abort();
 }
 
 #[tokio::test]
@@ -1264,6 +1317,39 @@ async fn get_latest_quotes_prefers_alpaca_snapshot_trade_price_and_guards_stale_
             "/v2/stocks/snapshots",
             get(|Query(params): Query<HashMap<String, String>>| async move {
                 let syms = params.get("symbols").cloned().unwrap_or_default();
+                if syms == "BRK.B" {
+                    return Json(json!({"BRK.B": {
+                        "latestTrade":{"t":"2026-12-17T16:45:02Z","p":510.20,"s":100},
+                        "latestQuote":{"t":"2026-12-17T16:45:02Z","bp":510.40,"ap":510.20}
+                    }}));
+                }
+                if syms == "SPY" {
+                    return Json(json!({"SPY": {
+                        "latestTrade":{"t":"2026-12-17T16:45:00Z","p":305.28,"s":100},
+                        "latestQuote":{"t":"2026-12-17T16:45:05Z","bp":288.01,"ap":308.95}
+                    }}));
+                }
+                if syms == "BIPC" {
+                    return Json(json!({"BIPC": {
+                        "latestTrade":{"t":"2026-12-17T16:40:00Z","p":49.10,"s":50},
+                        "latestQuote":{"t":"2026-12-17T14:40:00Z","bp":41.00,"ap":41.01}
+                    }}));
+                }
+                if syms == "JBL,BIPC" || syms == "BIPC,JBL" {
+                    return Json(json!({"JBL": {
+                        "latestTrade":{"t":"2026-12-17T16:45:05Z","p":305.28,"s":100},
+                        "latestQuote":{"t":"2026-12-17T16:45:06Z","bp":0,"ap":308.95}
+                    }, "BIPC": {
+                        "latestTrade":{"t":"2026-12-17T16:40:00Z","p":49.10,"s":50},
+                        "latestQuote":{"t":"2026-12-17T16:40:01Z","bp":41.00,"ap":0}
+                    }}));
+                }
+                if syms == "JBL" {
+                    return Json(json!({"JBL": {
+                        "latestTrade":{"t":"2026-11-20T20:55:00Z","p":305.28,"s":100},
+                        "latestQuote":{"t":"2026-12-17T16:45:00Z","bp":288.01,"ap":308.95}
+                    }}));
+                }
                 assert!(syms.contains("JBL"), "expected JBL in snapshots query, got {syms}");
                 assert!(syms.contains("BIPC"), "expected BIPC in snapshots query, got {syms}");
                 Json(json!({
@@ -1371,6 +1457,37 @@ async fn get_latest_quotes_prefers_alpaca_snapshot_trade_price_and_guards_stale_
     assert_eq!(payload["quotes"]["BRK-B"]["last_price"], "510.3");
     assert_eq!(payload["quotes"]["BRK-B"]["bid_price"], "510.2");
     assert_eq!(payload["quotes"]["BRK-B"]["ask_price"], "510.4");
+    let quote = http.get(format!("{base}/v1/quotes/latest?symbols=JBL"))
+        .header("Authorization", "Bearer snapshot-quotes-token-987654321")
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    assert_eq!(quote["quotes"]["JBL"]["last_price"], "298.48");
+    assert_eq!(quote["quotes"]["JBL"]["timestamp_utc"], "2026-12-17T16:45:00Z");
+    let crossed = http.get(format!("{base}/v1/quotes/latest?symbols=BRK-B"))
+        .header("Authorization", "Bearer snapshot-quotes-token-987654321")
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    assert_eq!(crossed["quotes"]["BRK-B"]["bid_price"], "510.4");
+    assert_eq!(crossed["quotes"]["BRK-B"]["ask_price"], "510.2");
+    assert_eq!(crossed["quotes"]["BRK-B"]["last_price"], "510.2");
+    let near = http.get(format!("{base}/v1/quotes/latest?symbols=SPY"))
+        .header("Authorization", "Bearer snapshot-quotes-token-987654321")
+        .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    assert_eq!(near["quotes"]["SPY"]["last_price"], "305.28");
+    assert_eq!(near["quotes"]["SPY"]["timestamp_utc"], "2026-12-17T16:45:00Z");
+    for symbols in ["BIPC", "JBL,BIPC"] {
+        let payload = http.get(format!("{base}/v1/quotes/latest?symbols={symbols}"))
+            .header("Authorization", "Bearer snapshot-quotes-token-987654321")
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        let b = &payload["quotes"]["BIPC"];
+        assert_eq!(b["last_price"], "49.1");
+        assert_eq!(b["timestamp_utc"], "2026-12-17T16:40:00Z");
+        assert!(b["bid_price"].is_null() && b["ask_price"].is_null());
+        if symbols.contains("JBL") {
+            let j = &payload["quotes"]["JBL"];
+            assert_eq!(j["last_price"], "305.28");
+            assert_eq!(j["timestamp_utc"], "2026-12-17T16:45:05Z");
+            assert!(j["bid_price"].is_null() && j["ask_price"].is_null());
+        }
+    }
 }
 
 #[tokio::test]

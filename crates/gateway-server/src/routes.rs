@@ -442,6 +442,9 @@ async fn submit_order_checked_locked(
 
     // 1. Idempotent client_order_id replay check (only after syntax validation so malformed or
     //    injection IDs never reach broker lookup, and whitespace-padded IDs normalize canonically).
+    let mut submission = crate::submission::Submission::new(
+        &state.config.vault_dir, &plugin_meta.id, &req.client_order_id,
+    );
     let validated_cid = gateway_core::validate_client_order_id(&req.client_order_id).ok();
     if let Some(ref clean_cid) = validated_cid {
         if let Some(existing) = state
@@ -472,7 +475,7 @@ async fn submit_order_checked_locked(
                     .record(&plugin_meta.id, clean_cid, existing.clone());
                 return Ok((CheckedOrderSubmission::IdempotentReplay(existing), None));
             }
-            Ok(None) | Err(GatewayError::NotFound(_)) => {}
+            Ok(None) | Err(GatewayError::NotFound(_)) => submission.check_absent()?,
             Err(e) => return Err(e),
         }
     }
@@ -588,14 +591,14 @@ async fn submit_order_checked_locked(
     };
 
     let mut write_ahead_plan: Option<GatewayPendingExitPlan> = None;
-    let reserve = async {
+    let mut reserve = async || {
         if let Err(err) = state.increment_orders_today().await {
             if !policy_ctx.strictly_reduces_risk(req) {
                 return Err(err);
             }
             tracing::error!("daily order count unavailable during verified close");
         }
-        Ok(())
+        submission.reserve()
     };
 
     let outcome = if needs_gateway_exit_plan {
@@ -623,7 +626,7 @@ async fn submit_order_checked_locked(
                 let customized = plugin.customize_wire_order(&broker_validated)?;
                 enforce_no_policy_weakening(&wire_req, &customized)?;
 
-                reserve.await?;
+                reserve().await?;
                 // WRITE-AHEAD PERSISTENCE: durably persist the exit plan BEFORE submitting the
                 // entry order to the broker so container crashes mid-flight still recover & arm!
                 if let Some(plan) = GatewayPendingExitPlan::new_write_ahead(&plugin_meta.id, req) {
@@ -685,7 +688,7 @@ async fn submit_order_checked_locked(
             }
         }
     } else {
-        execute_with_reservation(plugin.as_ref(), req, &policy_ctx, operator_approved, reserve).await
+        execute_with_reservation(plugin.as_ref(), req, &policy_ctx, operator_approved, reserve()).await
     };
 
     match outcome {
@@ -742,6 +745,7 @@ async fn submit_order_checked_locked(
                 .lock()
                 .await
                 .record(&plugin_meta.id, cid_key, order.clone());
+            // Keep the durable key if the reply is lost before the broker indexes this order.
             {
                 let mut seen = state.seen_fills.lock().await;
                 seen.track_order_id(&order.id);
@@ -812,6 +816,12 @@ async fn submit_order_checked_locked(
             Ok((CheckedOrderSubmission::Submitted(order), pending_fill))
         }
         Err(e) => {
+            if matches!(e, GatewayError::RateLimited { .. } | GatewayError::PolicyRejected(_)
+                | GatewayError::Validation(_) | GatewayError::Auth(_) | GatewayError::LiveExecutionLocked(_))
+                || matches!(e, GatewayError::OrderRejected { status: 400..=499, .. } if e.http_status_code() != 408)
+            {
+                submission.resolve();
+            }
             if matches!(e, GatewayError::Unavailable(_)) {
                 state.emit_alert(
                     TradeAlertKind::BrokerUnavailable,
@@ -1688,11 +1698,15 @@ async fn get_order_by_client_id(
             let proto = ProtoOrder::from(order.clone());
             negotiated_ok(&headers, StatusCode::OK, &proto, &order)
         }
-        Ok(None) => error_response(
-            &state,
-            &headers,
-            GatewayError::NotFound(format!("order with client_order_id {cid:?} not found")),
-        ),
+        Ok(None) | Err(GatewayError::NotFound(_)) => {
+            let pending = crate::submission::Submission::new(
+                &state.config.vault_dir, &plugin.metadata().id, &cid,
+            );
+            let error = pending.check_absent().err().unwrap_or_else(|| {
+                GatewayError::NotFound(format!("order with client_order_id {cid:?} not found"))
+            });
+            error_response(&state, &headers, error)
+        }
         Err(e) => error_response(&state, &headers, e),
     }
 }
@@ -2218,6 +2232,12 @@ async fn reject_pending_order(
             &headers,
             GatewayError::Conflict(format!("approval {approval_id:?} already resolved")),
         );
+    }
+    let submission = crate::submission::Submission::new(
+        &state.config.vault_dir, &pending.plugin_id, &pending.request.client_order_id,
+    );
+    if let Err(err) = submission.check_absent() {
+        return error_response(&state, &headers, err);
     }
     match state.resolve_approval(&approval_id, ApprovalStatus::Rejected, note, None) {
         Ok(resolved) => {

@@ -448,6 +448,29 @@ fn map_alpaca_order_with_parent(
     let broker_symbol = wire.symbol.trim().to_ascii_uppercase();
     let canonical = canonicalize_symbol(&broker_symbol);
     let raw_status = wire.status.clone();
+    let status = OrderStatus::from_broker_str(&raw_status);
+    let qty = parse_opt_decimal("order.qty", wire.qty.as_deref())?;
+    let cumulative = parse_opt_decimal("order.filled_qty", wire.filled_qty.as_deref())?;
+    let filled_avg_price =
+        parse_opt_decimal("order.filled_avg_price", wire.filled_avg_price.as_deref())?;
+    if matches!(
+        status,
+        OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected
+    ) {
+        let quantity = FixedDecimal::from_str_exact(wire.filled_qty.as_deref().unwrap_or("").trim())
+            .map_err(|_| GatewayError::Parse("terminal order requires exact cumulative fill quantity".into()))?;
+        if quantity.is_negative()
+            || qty.is_some_and(|total| quantity > total)
+            || filled_avg_price.is_some_and(|px| px.is_negative())
+            || (quantity.is_zero()
+                && (wire.filled_at.is_some()
+                    || filled_avg_price.is_some_and(|px| px.is_positive())))
+        {
+            return Err(GatewayError::Parse(
+                "inconsistent terminal order fill".into(),
+            ));
+        }
+    }
     let order_id = wire.id;
     let parent_order_id = wire
         .parent_order_id
@@ -480,17 +503,14 @@ fn map_alpaca_order_with_parent(
         order_type: parse_order_type(&wire.order_type),
         order_class: parse_order_class(wire.order_class.as_deref()),
         time_in_force: parse_tif(tif_opt),
-        qty: parse_opt_decimal("order.qty", wire.qty.as_deref())?,
+        qty,
         notional: parse_opt_decimal("order.notional", wire.notional.as_deref())?,
-        filled_qty: parse_decimal("order.filled_qty", wire.filled_qty.as_deref().unwrap_or(""))?,
-        filled_avg_price: parse_opt_decimal(
-            "order.filled_avg_price",
-            wire.filled_avg_price.as_deref(),
-        )?,
+        filled_qty: cumulative.unwrap_or(FixedDecimal::ZERO),
+        filled_avg_price,
         limit_price: parse_opt_decimal("order.limit_price", wire.limit_price.as_deref())?,
         stop_price: parse_opt_decimal("order.stop_price", wire.stop_price.as_deref())?,
         extended_hours: wire.extended_hours,
-        status: OrderStatus::from_broker_str(&raw_status),
+        status,
         raw_status,
         position_intent: parse_position_intent(wire.position_intent.as_deref()),
         submitted_at_utc: wire.submitted_at.map(format_utc_rfc3339),
@@ -708,6 +728,36 @@ mod tests {
         assert_eq!(clock.schedule_mode, "23_5");
         assert_eq!(clock.next_open_utc, "2026-12-07T14:30:00Z");
         assert_eq!(clock.next_close_utc, "2026-12-07T21:00:00Z");
+    }
+
+    #[test]
+    fn terminal_cancellations_preserve_explicit_partial_fills_and_reject_ambiguous_legs() {
+        for status in ["canceled", "expired", "rejected"] {
+            let mut order = serde_json::json!({
+                "id":"child", "symbol":"SPY", "side":"sell", "qty":"3", "status":status
+            });
+            for invalid in [serde_json::Value::Null, " ".into(), "-1".into(), "4".into(), "0.0000000001".into()] {
+                order["filled_qty"] = invalid;
+                assert!(parse_alpaca_order_json(&order.to_string(), "alpaca").is_err());
+            }
+            order["filled_qty"] = "0".into();
+            let zero = parse_alpaca_order_json(&order.to_string(), "alpaca").unwrap();
+            assert_eq!(zero.filled_qty, FixedDecimal::ZERO);
+            order["filled_avg_price"] = "-1".into();
+            assert!(parse_alpaca_order_json(&order.to_string(), "alpaca").is_err());
+            order["filled_avg_price"] = "100".into();
+            let parent = serde_json::json!({
+                "id":"parent","symbol":"SPY","side":"buy","status":"new","legs":[order]
+            });
+            assert!(
+                parse_alpaca_orders_json(&serde_json::json!([parent]).to_string(), "alpaca")
+                    .is_err()
+            );
+            order["filled_qty"] = "1".into();
+            let partial = parse_alpaca_order_json(&order.to_string(), "alpaca").unwrap();
+            let proto = gateway_core::proto::ProtoOrder::from(partial);
+            assert_eq!(proto.filled_qty.unwrap().units, 1);
+        }
     }
 
     #[test]

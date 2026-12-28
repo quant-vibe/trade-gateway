@@ -9,6 +9,7 @@ pub mod fill_watcher;
 pub mod notify_hub;
 pub mod routes;
 pub mod state;
+mod submission;
 pub mod ui;
 
 pub use exit_arming::{

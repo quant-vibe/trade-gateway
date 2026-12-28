@@ -46,6 +46,16 @@ active exits first. Earlier orders are absent from the new counter. If needed,
 wait for a new New York trading date before resuming entries. Never run
 `down -v` during an upgrade.
 
+Keep the vault on persistent storage. Run one writer per broker account. Before
+sending an order the gateway creates a zero-byte `pending-submit-*` file for its
+plugin and client order ID. A successful or uncertain submission keeps that
+ID reserved across restarts. Budget one inode per reserved ID. Use a unique ID
+for each new order. A delayed broker lookup can return HTTP 503 while the ID is
+reserved. Check broker orders, fills and approvals before taking further action.
+Never delete a marker or change the ID to retry an uncertain submission.
+An approval that may already have executed cannot be rejected. Once the broker
+confirms the order, approve the same ticket to reconcile its recorded order ID.
+
 For a local source build, use a separate tag and an explicit override.
 
 ```bash

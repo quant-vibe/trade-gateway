@@ -1444,9 +1444,8 @@ fn build_software_stop_order_request(
 }
 
 /// Wait for a canceled order to reach a confirmed terminal status on the broker.
-/// Returns `Ok(Some(order))` when confirmed terminal, `Ok(None)` if the order is no longer present
-/// in open/all orders, or `Err(...)` if the order remained non-terminal or broker polling failed.
-async fn wait_for_order_terminal(
+/// A capped history or a missing direct lookup cannot confirm cancellation.
+pub async fn wait_for_order_terminal(
     plugin: &dyn BrokerPlugin,
     order_id: &str,
     symbol: &str,
@@ -1471,7 +1470,12 @@ async fn wait_for_order_terminal(
                         found.raw_status
                     )));
                 } else {
-                    return Ok(None);
+                    last_err = Some(match plugin.get_order(order_id).await {
+                        Ok(Some(order)) if order.id == order_id && order.symbol == symbol
+                            && order.status.is_terminal() => return Ok(Some(order)),
+                        Err(e) => e,
+                        _ => GatewayError::Unavailable(format!("cancel unconfirmed for {order_id}")),
+                    });
                 }
             }
             Err(e) => {
@@ -1593,6 +1597,13 @@ pub async fn arm_or_upsize_exit_for_plan(
         return plan.armed_exit_order_ids;
     }
 
+    // Keep cumulative fill evidence across outages, including failures before entry lookup.
+    if let Some(hint) = observed_filled_qty_hint {
+        if hint > plan.filled_qty && (plan.entry_qty.is_zero() || hint <= plan.entry_qty) {
+            plan.filled_qty = hint;
+        }
+    }
+
     // 1. Fetch live broker positions and orders for this symbol.
     let mut positions = match plugin.list_positions().await {
         Ok(p) => p,
@@ -1627,11 +1638,21 @@ pub async fn arm_or_upsize_exit_for_plan(
         })
         .cloned();
     if entry_order.is_none() {
-        if let Ok(Some(found)) = plugin
-            .get_order_by_client_id(&plan.entry_client_order_id)
-            .await
-        {
-            entry_order = Some(found);
+        match plugin.get_order_by_client_id(&plan.entry_client_order_id).await {
+            Ok(found) => entry_order = found,
+            Err(err) => {
+                mark_plan_retry_pending(state, &mut plan, format!("entry lookup failed: {err}"));
+                // A missing position does not close an incomplete entry. Keep its exit IDs
+                // until a successful read can reconcile any fills on those orders.
+                if plan.filled_qty.is_positive()
+                    && entry_is_incomplete(&plan)
+                    && live_position_for_side(&positions, &plan.symbol, plan.entry_side).is_none()
+                {
+                    plan.status = GatewayExitPlanStatus::AwaitingFill;
+                }
+                upsert_plan_logged(state, plan.clone(), "entry_lookup_error").await;
+                return plan.armed_exit_order_ids;
+            }
         }
     }
 
@@ -1659,11 +1680,14 @@ pub async fn arm_or_upsize_exit_for_plan(
         if plan.status == GatewayExitPlanStatus::Submitting {
             plan.status = GatewayExitPlanStatus::AwaitingFill;
         }
-    } else if plan.status == GatewayExitPlanStatus::Submitting {
+    } else if plan.status == GatewayExitPlanStatus::Submitting && plan.filled_qty.is_zero() {
         // Entry was write-ahead persisted before submit, but broker doesn't know about it.
         if let Ok(created) = DateTime::parse_from_rfc3339(&plan.created_at_utc) {
             let age = Utc::now().signed_duration_since(created.with_timezone(&Utc));
-            if age.num_seconds() > SUBMITTING_ORPHAN_GRACE_SECS {
+            let submission = crate::submission::Submission::new(
+                &state.config.vault_dir, &plan.plugin_id, &plan.entry_client_order_id,
+            );
+            if age.num_seconds() > SUBMITTING_ORPHAN_GRACE_SECS && submission.check_absent().is_ok() {
                 plan.status = GatewayExitPlanStatus::Canceled;
                 plan.last_error = Some(
                     "write-ahead entry order not found on broker after grace window".to_string(),
@@ -1671,12 +1695,6 @@ pub async fn arm_or_upsize_exit_for_plan(
                 upsert_plan_logged(state, plan, "submitting_orphan_expired").await;
                 return Vec::new();
             }
-        }
-    }
-
-    if let Some(hint) = observed_filled_qty_hint {
-        if hint > plan.filled_qty {
-            plan.filled_qty = hint;
         }
     }
 
@@ -1691,7 +1709,7 @@ pub async fn arm_or_upsize_exit_for_plan(
         plan.position_seen_live = true;
     }
 
-    if plan.filled_qty.is_zero() && live_qty.is_zero() {
+    if plan.filled_qty.is_zero() {
         upsert_plan_logged(state, plan.clone(), "awaiting_first_fill").await;
         return plan.armed_exit_order_ids;
     }
