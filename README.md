@@ -26,9 +26,31 @@ All trades MUST pass through `quantvibe-trade-gateway`. Credentials are strictly
 For full transparency and self-custody, users run `quantvibe-trade-gateway` directly on their own host (`docker-compose.yml`, bound strictly to `127.0.0.1:8788` so `quant-agent`'s Control UI can bind `127.0.0.1:8787`). The user owns their broker keys, sets their own trading preferences and approval thresholds, receives immediate trade alerts, and holds full responsibility for execution.
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
+chmod 600 .env
 # Edit .env to set TRADE_GATEWAY_AUTH_TOKEN and QUANT_GATEWAY_VAULT_KEY
-docker compose up -d --build
+docker compose config --images
+docker compose pull trade-gateway
+docker compose up -d --no-build trade-gateway
+curl -fsS http://127.0.0.1:8788/healthz
+```
+
+Compose and the Kubernetes manifest pin the same multi-arch gateway by digest.
+After configuring the broker, check `curl -fsS http://127.0.0.1:8788/readyz`.
+A 503 means the broker is unavailable even if the process is healthy.
+
+**Upgrades** — Keep your original project name, volume and vault key. Update the
+Compose file and check for an old `TRADE_GATEWAY_IMAGE` override before pulling.
+On the first upgrade to persistent order counts, reconcile today's orders and
+active exits first. Earlier orders are absent from the new counter. If needed,
+wait for a new New York trading date before resuming entries. Never run
+`down -v` during an upgrade.
+
+For a local source build, use a separate tag and an explicit override.
+
+```bash
+docker build -t local/trade-gateway:dev .
+TRADE_GATEWAY_IMAGE=local/trade-gateway:dev docker compose up -d --pull never trade-gateway
 ```
 
 Open `http://127.0.0.1:8788/` to save broker keys (strictly write-only — zero reveal), configure trading preferences (including mandatory broker-native GTC brackets on opening equity entries and the default-`block` 30-day IRS wash-sale guard), review Stage B pending approvals, register personal alert webhooks/Bark notifications, and inspect redacted trade alerts.

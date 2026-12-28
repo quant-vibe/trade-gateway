@@ -39,7 +39,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: trade-gateway
-          image: docker.io/quantvibe/quantvibe-trade-gateway:latest
+          image: docker.io/quantvibe/quantvibe-trade-gateway:sha-74cbb64@sha256:a67eaf0ae78bbab3fcdb4cdab4a179710f45ada3f6af0ce5980c30228409339b
           imagePullPolicy: IfNotPresent
           args:
             - serve
