@@ -194,8 +194,7 @@ impl GatewayPendingExitPlan {
     }
 
     /// Stable key identifying the entry order for deterministic exit `client_order_id` generation.
-    /// Prefers the immutable key captured on creation / non-empty `entry_client_order_id` so
-    /// populating `entry_order_id` after a concurrent WS fill never shifts the exit key.
+    /// New plans capture a permanent key. Older plans used the broker order ID first.
     pub fn idempotency_key(&self) -> &str {
         if let Some(key) = self
             .idempotency_key
@@ -205,10 +204,6 @@ impl GatewayPendingExitPlan {
         {
             return key;
         }
-        let cid = self.entry_client_order_id.trim();
-        if !cid.is_empty() {
-            return cid;
-        }
         if let Some(oid) = self
             .entry_order_id
             .as_deref()
@@ -216,6 +211,10 @@ impl GatewayPendingExitPlan {
             .filter(|s| !s.is_empty())
         {
             return oid;
+        }
+        let cid = self.entry_client_order_id.trim();
+        if !cid.is_empty() {
+            return cid;
         }
         self.plan_id.as_str()
     }
@@ -1573,7 +1572,8 @@ pub async fn arm_or_upsize_exit_for_plan(
     let Some(mut plan) = state.exit_plans.lock().await.get(plan_id) else {
         return Vec::new();
     };
-    if plan.status.is_terminal() {
+    let halt = state.current_kill_switch();
+    if plan.status.is_terminal() || (halt.enabled && !halt.allow_risk_reducing_closes) {
         return plan.armed_exit_order_ids;
     }
     if plan.status == GatewayExitPlanStatus::RetryPending

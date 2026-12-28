@@ -112,7 +112,7 @@ pub async fn execute_two_layer_order_pipeline(
     request: &OrderRequest,
     policy_ctx: &PolicyContext,
 ) -> Result<PipelineOutcome, GatewayError> {
-    execute_two_layer_order_pipeline_inner(plugin, request, policy_ctx, false).await
+    execute_with_reservation(plugin, request, policy_ctx, false, std::future::ready(Ok(()))).await
 }
 
 /// Execute an order AFTER explicit operator approval (still re-verifying ALL hard Layer 1 risk
@@ -122,14 +122,16 @@ pub async fn execute_approved_order_pipeline(
     request: &OrderRequest,
     policy_ctx: &PolicyContext,
 ) -> Result<PipelineOutcome, GatewayError> {
-    execute_two_layer_order_pipeline_inner(plugin, request, policy_ctx, true).await
+    execute_with_reservation(plugin, request, policy_ctx, true, std::future::ready(Ok(()))).await
 }
 
-async fn execute_two_layer_order_pipeline_inner(
+/// Reserve the daily budget only after approval and validation, before broker submission.
+pub async fn execute_with_reservation(
     plugin: &dyn BrokerPlugin,
     request: &OrderRequest,
     policy_ctx: &PolicyContext,
     operator_approved: bool,
+    reserve: impl std::future::Future<Output = Result<(), GatewayError>>,
 ) -> Result<PipelineOutcome, GatewayError> {
     // LAYER 1: Non-bypassable Common Policy Enforcement
     let decision = evaluate_pre_trade_policy(request, policy_ctx);
@@ -153,6 +155,7 @@ async fn execute_two_layer_order_pipeline_inner(
     enforce_no_policy_weakening(request, &customized)?;
 
     // LAYER 3: Broker Execution
+    reserve.await?;
     let order = plugin.submit_order(&customized).await?;
     Ok(PipelineOutcome::Submitted {
         decision,

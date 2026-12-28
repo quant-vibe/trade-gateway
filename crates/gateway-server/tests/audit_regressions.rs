@@ -1073,6 +1073,14 @@ async fn exit_arming_cancel_fill_abort_filled_subtraction_and_cross_owner_covera
     p_empty.entry_order_id = Some("broker-oid-2".into());
     assert_eq!(p_empty.idempotency_key(), before_empty);
 
+    let mut legacy = serde_json::to_value(&p_key).unwrap();
+    legacy.as_object_mut().unwrap().remove("idempotency_key");
+    let old: GatewayPendingExitPlan = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        deterministic_gateway_exit_client_order_id(old.idempotency_key(), "tp", 1),
+        deterministic_gateway_exit_client_order_id("broker-oid-1", "tp", 1)
+    );
+
     // 2. wait_for_order_terminal finds Filled during software-stop cancel -> aborts without bump!
     let mut plan = make_plan("entry-cancel-fill", "5");
     plan.entry_order_id = Some("e-cf".into());
@@ -1094,6 +1102,11 @@ async fn exit_arming_cancel_fill_abort_filled_subtraction_and_cross_owner_covera
         g.positions.insert("NVDA".into(), sample_position("NVDA", "5", "88.00"));
         g.cancel_fills_order_qty = Some((OrderStatus::Filled, fd("5")));
     }
+    state.set_kill_switch(true, "full halt".into(), false).unwrap();
+    arm_or_upsize_exit_for_plan(&state, &plugin, &plan_id, None).await;
+    assert_eq!(state.exit_plans.lock().await.get(&plan_id).unwrap().status, GatewayExitPlanStatus::Armed);
+    assert!(broker.ledger.lock().await.cancel_fills_order_qty.is_some());
+    state.set_kill_switch(true, "exits only".into(), true).unwrap();
     arm_or_upsize_exit_for_plan(&state, &plugin, &plan_id, None).await;
     let p_after = state.exit_plans.lock().await.get(&plan_id).unwrap();
     assert_eq!(p_after.exit_revision, 1, "must NOT bump revision when cancel sees fill");
@@ -1494,6 +1507,83 @@ async fn exit_arming_terminal_adoption_lookup_err_replace_qty_replaced_status_cl
     assert_eq!(broker.ledger.lock().await.submitted_requests.len(), 1);
 
     gw_handle.abort();
+}
+
+#[tokio::test]
+async fn both_halt_endpoints_wait_for_orders_and_exit_arming() {
+    let dir = tempdir().unwrap();
+    let broker = LocalExchangePlugin::new("localex", true, true, true);
+    let (base, state, server) = start_server(dir.path().to_path_buf(), broker, |_| {}).await;
+    let client = reqwest::Client::new();
+    for rpc in [true, false] {
+        let halt = ProtoKillSwitchRequest {
+            enabled: true,
+            reason: "operator halt".into(),
+            allow_risk_reducing_closes: false,
+        };
+        let (path, body) = if rpc {
+            ("/rpc", encode_proto(&PluginRpcRequest {
+                protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
+                request_id: 10,
+                plugin_id: "localex".into(),
+                payload: Some(PluginRpcRequestPayload::SetKillSwitch(halt)),
+            }))
+        } else {
+            ("/v1/kill-switch", encode_proto(&halt))
+        };
+        let order = state.order_gate_lock.lock().await;
+        let exit = state.exit_arming_lock.lock().await;
+        let response = client.post(format!("{base}{path}"))
+            .header("Content-Type", CONTENT_TYPE_PROTOBUF).body(body).send();
+        tokio::pin!(response);
+        let wait = Duration::from_millis(100);
+        assert!(tokio::time::timeout(wait, &mut response).await.is_err());
+        drop(order);
+        assert!(tokio::time::timeout(wait, &mut response).await.is_err());
+        assert!(state.order_gate_lock.try_lock().is_err());
+        drop(exit);
+        assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+        assert!(state.current_kill_switch().enabled);
+        state.set_kill_switch(false, String::new(), false).unwrap();
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn halt_requires_explicit_clear_across_repeated_restarts() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("kill_switch.json");
+    let boot = || GatewayState::new(
+        GatewayServerConfig::test_paper(dir.path().to_path_buf()),
+        PluginRegistry::new("localex"),
+    ).unwrap();
+    fs::write(&path, b"{").unwrap();
+    assert!(boot().current_kill_switch().enabled);
+    assert!(boot().current_kill_switch().enabled);
+    fs::rename(&path, dir.path().join("kill_switch.json.corrupt.20261010")).unwrap();
+    assert!(boot().current_kill_switch().enabled);
+    boot().set_kill_switch(false, "operator reset".into(), true).unwrap();
+    assert!(!boot().current_kill_switch().enabled);
+}
+
+#[tokio::test]
+async fn daily_budget_survives_gateway_restart() {
+    let dir = tempdir().unwrap();
+    let boot = || GatewayState::new(
+        GatewayServerConfig::test_paper(dir.path().to_path_buf()),
+        PluginRegistry::new("localex"),
+    ).unwrap();
+    let state = boot();
+    assert_eq!(state.current_orders_today().await, 0);
+    state.increment_orders_today().await.unwrap();
+    drop(state);
+    assert_eq!(boot().current_orders_today().await, 1);
+    let path = dir.path().join("order_count.json");
+    fs::write(&path, br#"["2000-01-01",42]"#).unwrap();
+    assert_eq!(boot().current_orders_today().await, 0);
+    fs::write(&path, b"{").unwrap();
+    assert_eq!(boot().current_orders_today().await, usize::MAX);
+    assert!(boot().increment_orders_today().await.is_err());
 }
 
 #[tokio::test]
@@ -1991,6 +2081,29 @@ fn gateway_core_oco_stop_limit_and_proto_saturation_and_binary_env_fail_closed()
         extra: BTreeMap::new(),
     };
 
+    let mut live = base_ctx("5");
+    live.config.environment = ExecutionEnvironment::Live;
+    live.account.environment = ExecutionEnvironment::Live;
+    live.plugin_environment = ExecutionEnvironment::Live;
+    live.live_locks = LiveSafetyLocks { allow_live_execution: true, confirm_live_execution: true };
+    let close = make_oco(OrderSide::Sell, "110", "95", "94.5");
+    let mut open = close.clone();
+    open.side = OrderSide::Buy;
+    open.order_class = OrderClass::Simple;
+    open.limit_price = Some(fd("100"));
+    open.position_intent = None;
+    open.take_profit = None;
+    open.stop_loss = None;
+    let allowed = evaluate_pre_trade_policy(&open, &live);
+    assert!(allowed.allowed, "{:?}", allowed.rejection_reasons);
+    for baseline in [None, Some(fd("0")), Some(fd("-1"))] {
+        live.account.last_equity = baseline;
+        assert!(evaluate_pre_trade_policy(&close, &live).allowed);
+        let rejected = evaluate_pre_trade_policy(&open, &live);
+        assert!(!rejected.allowed);
+        assert!(rejected.verdicts.iter().any(|v| v.rule_id == "loss_baseline" && !v.passed));
+    }
+
     let bad_sell = evaluate_pre_trade_policy(&make_oco(OrderSide::Sell, "110", "95", "96"), &base_ctx("5"));
     assert!(!bad_sell.allowed);
     assert!(bad_sell.verdicts.iter().any(|v| v.rule_id == "oco_stop_limit_order" && !v.passed));
@@ -2243,6 +2356,16 @@ async fn full_e2e_protobuf_submit_instant_fill_exit_arming_callback_replace_canc
         extra: BTreeMap::new(),
     };
     let pb_submit = ProtoSubmitOrderRequest::from(&entry_req);
+    let budget = dir.path().join("order_count.json");
+    fs::create_dir(&budget).unwrap();
+    let denied = http.post(format!("{base1}/v1/orders"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&pb_submit)).send().await.unwrap();
+    assert!(!denied.status().is_success());
+    assert!(broker.ledger.lock().await.submitted_requests.is_empty());
+    assert!(state1.exit_plans.lock().await.list_all().is_empty());
+    fs::remove_dir(&budget).unwrap();
     let submit_resp = http
         .post(format!("{base1}/v1/orders"))
         .header("Authorization", format!("Bearer {token}"))
@@ -2255,6 +2378,12 @@ async fn full_e2e_protobuf_submit_instant_fill_exit_arming_callback_replace_canc
     assert_eq!(submit_resp.status(), StatusCode::CREATED);
     let entry_pb: ProtoOrder = decode_proto(&submit_resp.bytes().await.unwrap()).unwrap();
     assert_eq!(entry_pb.client_order_id, "e2e-proto-entry-1");
+    let replay = http.post(format!("{base1}/v1/orders"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", CONTENT_TYPE_PROTOBUF)
+        .body(encode_proto(&pb_submit)).send().await.unwrap();
+    assert!(replay.status().is_success());
+    assert_eq!(state1.current_orders_today().await, 1);
 
     // Instant fill must have immediately armed a resting TP exit AND dispatched the signed callback!
     tokio::time::timeout(Duration::from_secs(3), cb_done.wait())
@@ -2347,6 +2476,9 @@ async fn full_e2e_protobuf_submit_instant_fill_exit_arming_callback_replace_canc
         .await
         .unwrap();
     assert_eq!(blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(state2.current_orders_today().await, 1);
+    fs::remove_file(&budget).unwrap();
+    fs::create_dir(&budget).unwrap();
 
     // Risk-reducing close of existing NVDA position MUST still be allowed under fail-closed kill switch.
     let close_req = OrderRequest {
@@ -2381,6 +2513,7 @@ async fn full_e2e_protobuf_submit_instant_fill_exit_arming_callback_replace_canc
         .await
         .unwrap();
     assert_eq!(close_resp.status(), StatusCode::CREATED);
+    fs::remove_dir(&budget).unwrap();
 
     // Operator explicitly disarms kill switch over binary Protobuf -> opening order now passes!
     let disarm = ProtoKillSwitchRequest {
@@ -2412,6 +2545,7 @@ async fn full_e2e_protobuf_submit_instant_fill_exit_arming_callback_replace_canc
         .await
         .unwrap();
     assert_eq!(ok_after.status(), StatusCode::CREATED);
+    assert_eq!(state2.current_orders_today().await, 2);
 
     gw2.abort();
     cb_handle.abort();

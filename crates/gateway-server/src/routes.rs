@@ -36,8 +36,8 @@ use gateway_core::{
     SaveAlertDestinationRequest, SaveCredentialsRequest, TradeAlertKind, UserTradingPreferences,
 };
 use gateway_plugin_sdk::{
-    dispatch_proto_request, enforce_no_policy_weakening, execute_approved_order_pipeline,
-    execute_two_layer_order_pipeline, gateway_error_to_proto, BrokerPlugin, PipelineOutcome,
+    dispatch_proto_request, enforce_no_policy_weakening, gateway_error_to_proto,
+    pipeline::execute_with_reservation, BrokerPlugin, PipelineOutcome,
     PLUGIN_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -588,6 +588,15 @@ async fn submit_order_checked_locked(
     };
 
     let mut write_ahead_plan: Option<GatewayPendingExitPlan> = None;
+    let reserve = async {
+        if let Err(err) = state.increment_orders_today().await {
+            if !policy_ctx.strictly_reduces_risk(req) {
+                return Err(err);
+            }
+            tracing::error!("daily order count unavailable during verified close");
+        }
+        Ok(())
+    };
 
     let outcome = if needs_gateway_exit_plan {
         // LAYER 1: Validate full request INCLUDING exit target/stop geometry BEFORE stripping legs.
@@ -614,6 +623,7 @@ async fn submit_order_checked_locked(
                 let customized = plugin.customize_wire_order(&broker_validated)?;
                 enforce_no_policy_weakening(&wire_req, &customized)?;
 
+                reserve.await?;
                 // WRITE-AHEAD PERSISTENCE: durably persist the exit plan BEFORE submitting the
                 // entry order to the broker so container crashes mid-flight still recover & arm!
                 if let Some(plan) = GatewayPendingExitPlan::new_write_ahead(&plugin_meta.id, req) {
@@ -674,10 +684,8 @@ async fn submit_order_checked_locked(
                 }
             }
         }
-    } else if operator_approved {
-        execute_approved_order_pipeline(plugin.as_ref(), req, &policy_ctx).await
     } else {
-        execute_two_layer_order_pipeline(plugin.as_ref(), req, &policy_ctx).await
+        execute_with_reservation(plugin.as_ref(), req, &policy_ctx, operator_approved, reserve).await
     };
 
     match outcome {
@@ -728,7 +736,6 @@ async fn submit_order_checked_locked(
             decision, order, ..
         }) => {
             let order = *order;
-            state.increment_orders_today().await;
             let cid_key = validated_cid.as_deref().unwrap_or(&req.client_order_id);
             state
                 .idempotency
@@ -1324,11 +1331,11 @@ async fn protobuf_rpc_endpoint(
             }
         }
         Some(PluginRpcRequestPayload::SetKillSwitch(ks_req)) => {
-            match state.set_kill_switch(
+            match state.update_kill_switch(
                 ks_req.enabled,
                 ks_req.reason,
                 ks_req.allow_risk_reducing_closes,
-            ) {
+            ).await {
                 Ok(updated) => {
                     let resp = PluginRpcResponse {
                         protocol_version: PLUGIN_PROTOCOL_VERSION.to_string(),
@@ -2024,7 +2031,7 @@ async fn set_kill_switch(
             }
         }
     };
-    match state.set_kill_switch(req.enabled, req.reason, req.allow_risk_reducing_closes) {
+    match state.update_kill_switch(req.enabled, req.reason, req.allow_risk_reducing_closes).await {
         Ok(updated) => {
             let proto = ProtoKillSwitchState::from(updated.clone());
             negotiated_ok(&headers, StatusCode::OK, &proto, &updated)

@@ -41,6 +41,7 @@ use uuid::Uuid;
 
 const PREFERENCES_FILE_NAME: &str = "preferences.json";
 const KILL_SWITCH_FILE_NAME: &str = "kill_switch.json";
+const ORDER_COUNT_FILE: &str = "order_count.json";
 const PENDING_APPROVALS_FILE_NAME: &str = "pending_approvals.json";
 const ALERT_DESTINATIONS_FILE_NAME: &str = "alert_destinations.json";
 const WASH_SALE_LOSSES_FILE_NAME: &str = "wash_sale_losses.json";
@@ -367,27 +368,29 @@ impl GatewayState {
         let risk = prefs.to_risk_policy(config.environment);
 
         let kill_switch_path = config.vault_dir.join(KILL_SWITCH_FILE_NAME);
+        // Never rename a broken halt away. A subsequent restart must see the same
+        // evidence until an explicit operator reset replaces it atomically.
         let kill_switch: KillSwitchState =
             match read_non_symlink_file(&kill_switch_path, "kill switch state file") {
-                Ok(Some(raw)) => match serde_json::from_str(&raw) {
-                    Ok(ks) => ks,
-                    Err(_) => {
-                        if let Some(q) = quarantine_corrupt_file(&kill_switch_path) {
-                            quarantined_files.push(q);
-                        }
-                        fail_closed_kill_switch("corrupt or unreadable kill_switch.json (fail-closed)")
+                Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_else(|_| {
+                    fail_closed_kill_switch("corrupt or unreadable kill_switch.json (fail-closed)")
+                }),
+                Ok(None) => {
+                    let mut entries = fs::read_dir(&config.vault_dir)
+                        .map_err(|e| GatewayError::Vault(format!("cannot inspect halt state: {e}")))?;
+                    if entries.any(|entry| match entry {
+                        Ok(e) => e.file_name().to_string_lossy().starts_with("kill_switch.json.corrupt."),
+                        Err(_) => true,
+                    }) {
+                        fail_closed_kill_switch("previously quarantined halt requires manual reset")
+                    } else {
+                        KillSwitchState::default()
                     }
-                },
-                Ok(None) => KillSwitchState::default(),
+                }
                 Err(GatewayError::Vault(msg)) if msg.contains("symlink") => {
                     return Err(GatewayError::Vault(msg));
                 }
-                Err(_) => {
-                    if let Some(q) = quarantine_corrupt_file(&kill_switch_path) {
-                        quarantined_files.push(q);
-                    }
-                    fail_closed_kill_switch("corrupt or unreadable kill_switch.json (fail-closed)")
-                }
+                Err(_) => fail_closed_kill_switch("corrupt or unreadable kill_switch.json (fail-closed)"),
             };
 
         let approvals_path = config.vault_dir.join(PENDING_APPROVALS_FILE_NAME);
@@ -485,6 +488,17 @@ impl GatewayState {
         }
 
         let default_plugin = registry.default_plugin_id();
+        let today = current_ny_date();
+        let restored_budget = match read_non_symlink_file(
+            &config.vault_dir.join(ORDER_COUNT_FILE), "daily order count",
+        ) {
+            Ok(None) => (today, 0),
+            Ok(Some(raw)) => match serde_json::from_str::<(NaiveDate, usize)>(&raw) {
+                Ok((date, count)) if date <= today => (date, count),
+                _ => (today, usize::MAX),
+            },
+            Err(_) => (today, usize::MAX),
+        };
         let state = Arc::new(Self {
             config,
             registry,
@@ -507,7 +521,7 @@ impl GatewayState {
             wash_sale_losses: AsyncMutex::new(wash_sale_losses),
             exit_arming_lock: AsyncMutex::new(()),
             idempotency: AsyncMutex::new(IdempotencyLedger::default()),
-            orders_today: AsyncMutex::new((current_ny_date(), 0)),
+            orders_today: AsyncMutex::new(restored_budget),
             daily_pnl: RwLock::new(FixedDecimal::ZERO),
             seen_fill_ids: RwLock::new((false, HashSet::new())),
             order_gate_lock: AsyncMutex::new(()),
@@ -604,15 +618,18 @@ impl GatewayState {
         guard.1
     }
 
-    /// Increment current day's submitted order count (with NY trading-date rollover).
-    pub async fn increment_orders_today(&self) {
+    /// Reserve before sending. Ambiguous deliveries continue to consume budget.
+    pub async fn increment_orders_today(&self) -> Result<(), GatewayError> {
         let today = current_ny_date();
         let mut guard = self.orders_today.lock().await;
-        if guard.0 != today {
-            guard.0 = today;
-            guard.1 = 0;
-        }
-        guard.1 = guard.1.saturating_add(1);
+        let count = if guard.0 == today { guard.1 } else { 0 };
+        let next = (today, count.checked_add(1)
+            .ok_or_else(|| GatewayError::Vault("daily order budget unavailable".into()))?);
+        let bytes = serde_json::to_vec(&next)
+            .map_err(|e| GatewayError::Vault(format!("daily order budget: {e}")))?;
+        atomic_write_0600_file(&self.config.vault_dir.join(ORDER_COUNT_FILE), &bytes)?;
+        *guard = next;
+        Ok(())
     }
 
     /// Compute conservative intraday daily PnL from live broker `account.equity - account.last_equity`
@@ -713,6 +730,18 @@ impl GatewayState {
         self.kill_switch.read().map(|g| g.clone()).unwrap_or_else(|_| {
             fail_closed_kill_switch("kill switch lock poisoned (fail-closed)")
         })
+    }
+
+    /// Drain submissions and automatic exit mutations before acknowledging the halt.
+    pub async fn update_kill_switch(
+        &self,
+        enabled: bool,
+        reason: String,
+        allow_risk_reducing_closes: bool,
+    ) -> Result<KillSwitchState, GatewayError> {
+        let _orders = self.order_gate_lock.lock().await;
+        let _exits = self.exit_arming_lock.lock().await;
+        self.set_kill_switch(enabled, reason, allow_risk_reducing_closes)
     }
 
     pub fn set_kill_switch(
