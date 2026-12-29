@@ -371,6 +371,19 @@ impl GatewayExitPlanStore {
             .cloned()
     }
 
+    /// Reverse lookup of persisted entry `client_order_id` by broker `order_id`.
+    pub fn client_order_id_for_order(&self, plugin_id: &str, order_id: &str) -> Option<String> {
+        let oid = order_id.trim();
+        if oid.is_empty() {
+            return None;
+        }
+        self.plans
+            .values()
+            .find(|p| p.plugin_id == plugin_id && p.entry_order_id.as_deref() == Some(oid))
+            .map(|p| p.entry_client_order_id.trim().to_string())
+            .filter(|cid| !cid.is_empty())
+    }
+
     pub fn list_all(&self) -> Vec<GatewayPendingExitPlan> {
         let mut out: Vec<_> = self.plans.values().cloned().collect();
         out.sort_by(|a, b| b.created_at_utc.cmp(&a.created_at_utc));

@@ -1711,6 +1711,72 @@ async fn get_order_by_client_id(
     }
 }
 
+/// Enrich fills missing `client_order_id` (e.g., Alpaca `/v2/account/activities/FILL`) from
+/// the gateway's in-memory idempotency ledger, persisted exit-plan store, and broker order history.
+pub(crate) async fn enrich_fill_client_order_ids(
+    state: &GatewayState,
+    plugin: &dyn gateway_plugin_sdk::BrokerPlugin,
+    fills: &mut [gateway_core::Fill],
+) {
+    let missing_any = fills
+        .iter()
+        .any(|f| f.client_order_id.as_deref().is_none_or(|s| s.trim().is_empty()));
+    if !missing_any {
+        return;
+    }
+    let plugin_id = plugin.metadata().id.clone();
+    {
+        let ledger = state.idempotency.lock().await;
+        let plans = state.exit_plans.lock().await;
+        for f in fills.iter_mut() {
+            if f.client_order_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                continue;
+            }
+            let oid = f.order_id.trim();
+            if oid.is_empty() {
+                continue;
+            }
+            if let Some(cid) = ledger
+                .find_client_order_id(&plugin_id, oid)
+                .or_else(|| plans.client_order_id_for_order(&plugin_id, oid))
+            {
+                f.client_order_id = Some(cid);
+            }
+        }
+    }
+    let still_missing = fills
+        .iter()
+        .any(|f| f.client_order_id.as_deref().is_none_or(|s| s.trim().is_empty()) && !f.order_id.trim().is_empty());
+    if !still_missing {
+        return;
+    }
+    if let Ok(orders) = plugin
+        .list_orders(&OrderFilter {
+            status: Some("all".to_string()),
+            limit: Some(200),
+            symbols: Vec::new(),
+        })
+        .await
+    {
+        let by_id: std::collections::HashMap<String, String> = orders
+            .into_iter()
+            .filter_map(|o| {
+                let id = o.id.trim().to_string();
+                let cid = o.client_order_id.trim().to_string();
+                (!id.is_empty() && !cid.is_empty()).then_some((id, cid))
+            })
+            .collect();
+        for f in fills.iter_mut() {
+            if f.client_order_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                continue;
+            }
+            if let Some(cid) = by_id.get(f.order_id.trim()) {
+                f.client_order_id = Some(cid.clone());
+            }
+        }
+    }
+}
+
 async fn list_fills(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -1725,7 +1791,8 @@ async fn list_fills(
         limit: q.limit,
     };
     match plugin.list_fills(&filter).await {
-        Ok(fills) => {
+        Ok(mut fills) => {
+            enrich_fill_client_order_ids(&state, plugin.as_ref(), &mut fills).await;
             state.observe_polled_fills(&plugin.metadata().id, &fills);
             let proto = ProtoListFillsResponse {
                 fills: fills.iter().cloned().map(ProtoFill::from).collect(),
@@ -2565,4 +2632,71 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             security_middleware,
         ))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod fill_enrichment_tests {
+    use super::*;
+    use gateway_core::{Fill, FixedDecimal, OrderSide, OrderStatus, OrderType, SecretString, TimeInForce};
+    use gateway_plugin_sdk::PluginRegistry;
+    use plugin_papersim::PaperSimPlugin;
+
+    #[tokio::test]
+    async fn enrich_fill_client_order_ids_recovers_missing_cid_from_ledger_and_broker_orders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sim = Arc::new(PaperSimPlugin::new(FixedDecimal::from_i64(100_000).unwrap()));
+        let reg = PluginRegistry::new("papersim");
+        reg.register(sim.clone()).expect("register");
+        let mut cfg = crate::state::GatewayServerConfig::test_paper(dir.path().to_path_buf());
+        cfg.auth_token = Some(SecretString::new("test-gateway-auth-token-ok"));
+        let state = GatewayState::new(cfg, reg).expect("state");
+
+        let ord = Order {
+            id: "ord-ledger-1".to_string(),
+            client_order_id: "qv-ag_val-abc".to_string(),
+            plugin_id: "papersim".to_string(),
+            symbol: "LYB".to_string(),
+            broker_symbol: "LYB".to_string(),
+            asset_class: AssetClass::UsEquity,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            order_class: OrderClass::Simple,
+            time_in_force: TimeInForce::Day,
+            qty: Some(gateway_core::FixedDecimal::from_i64(5).unwrap()),
+            notional: None,
+            filled_qty: gateway_core::FixedDecimal::from_i64(5).unwrap(),
+            limit_price: Some(gateway_core::FixedDecimal::from_i64(80).unwrap()),
+            stop_price: None,
+            filled_avg_price: Some(gateway_core::FixedDecimal::from_i64(80).unwrap()),
+            status: OrderStatus::Filled,
+            raw_status: "filled".to_string(),
+            position_intent: None,
+            parent_order_id: None,
+            legs: Vec::new(),
+            submitted_at_utc: Some("2026-12-29T15:02:01Z".to_string()),
+            filled_at_utc: Some("2026-12-29T15:02:10Z".to_string()),
+            extended_hours: false,
+        };
+        state
+            .idempotency
+            .lock()
+            .await
+            .record("papersim", "qv-ag_val-abc", ord);
+
+        let mut fills = vec![Fill {
+            id: "fill-1".to_string(),
+            order_id: "ord-ledger-1".to_string(),
+            client_order_id: None,
+            plugin_id: "papersim".to_string(),
+            symbol: "LYB".to_string(),
+            broker_symbol: "LYB".to_string(),
+            side: OrderSide::Buy,
+            qty: gateway_core::FixedDecimal::from_i64(5).unwrap(),
+            price: gateway_core::FixedDecimal::from_i64(80).unwrap(),
+            executed_at_utc: "2026-12-29T15:02:10Z".to_string(),
+        }];
+
+        enrich_fill_client_order_ids(&state, sim.as_ref(), &mut fills).await;
+        assert_eq!(fills[0].client_order_id.as_deref(), Some("qv-ag_val-abc"));
+    }
 }

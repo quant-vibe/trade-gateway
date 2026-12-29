@@ -3552,6 +3552,19 @@ impl IdempotencyLedger {
             .get(&(plugin_id.to_string(), client_order_id.to_string()))
     }
 
+    /// Reverse lookup of `client_order_id` by broker `order_id` within a plugin scope,
+    /// used to enrich fill records from brokers whose fill activity feeds omit `client_order_id`.
+    pub fn find_client_order_id(&self, plugin_id: &str, order_id: &str) -> Option<String> {
+        let oid = order_id.trim();
+        if oid.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|((pid, _), ord)| pid == plugin_id && ord.id.trim() == oid)
+            .map(|((_, cid), _)| cid.clone())
+    }
+
     pub fn record(&mut self, plugin_id: &str, client_order_id: &str, order: Order) {
         let key = (plugin_id.to_string(), client_order_id.to_string());
         if !self.entries.contains_key(&key) {
@@ -5375,5 +5388,43 @@ mod tests {
         sell_four.limit_price = Some(FixedDecimal::from_i64(175).unwrap());
         sell_four.position_intent = Some(PositionIntent::SellToClose);
         assert!(evaluate_pre_trade_policy(&sell_four, &ctx).allowed);
+    }
+
+    #[test]
+    fn idempotency_ledger_reverse_lookup_recovers_client_order_id_by_broker_order_id() {
+        let mut ledger = IdempotencyLedger::new(32);
+        let ord = Order {
+            id: "alpaca-ord-991".to_string(),
+            client_order_id: "qv-ag_val-12345".to_string(),
+            plugin_id: "alpaca".to_string(),
+            symbol: "LYB".to_string(),
+            broker_symbol: "LYB".to_string(),
+            asset_class: AssetClass::UsEquity,
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            order_class: OrderClass::Simple,
+            time_in_force: TimeInForce::Day,
+            qty: Some(FixedDecimal::from_i64(10).unwrap()),
+            notional: None,
+            filled_qty: FixedDecimal::from_i64(10).unwrap(),
+            limit_price: Some(FixedDecimal::from_i64(80).unwrap()),
+            stop_price: None,
+            filled_avg_price: Some(FixedDecimal::from_i64(80).unwrap()),
+            status: OrderStatus::Filled,
+            raw_status: "filled".to_string(),
+            position_intent: None,
+            parent_order_id: None,
+            legs: Vec::new(),
+            submitted_at_utc: Some("2026-12-29T15:02:01Z".to_string()),
+            filled_at_utc: Some("2026-12-29T15:02:10Z".to_string()),
+            extended_hours: false,
+        };
+        ledger.record("alpaca", "qv-ag_val-12345", ord);
+        assert_eq!(
+            ledger.find_client_order_id("alpaca", "alpaca-ord-991").as_deref(),
+            Some("qv-ag_val-12345")
+        );
+        assert_eq!(ledger.find_client_order_id("other", "alpaca-ord-991"), None);
+        assert_eq!(ledger.find_client_order_id("alpaca", "unknown"), None);
     }
 }
